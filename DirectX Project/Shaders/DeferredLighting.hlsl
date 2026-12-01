@@ -85,6 +85,15 @@ VertexOut VS(uint vertID : SV_VertexID)
     return o;
 }
 
+static const float kFogDensity = 0.00035f;
+
+float3 SkyColor(float3 dir)
+{
+    const float3 horizon = float3(0.55f, 0.62f, 0.72f);
+    const float3 zenith = float3(0.22f, 0.36f, 0.62f);
+    return lerp(horizon, zenith, saturate(dir.y * 2.5f));
+}
+
 int SelectCascade(float viewDepth)
 {
     float splits[NUM_CASCADES];
@@ -101,9 +110,13 @@ int SelectCascade(float viewDepth)
 float CalcShadowFactor(float3 posW)
 {
     float4 posV = mul(float4(posW, 1.f), gView);
+    if (abs(posV.z) > gCascadeSplits.w)
+        return 1.0f;
     int cascade = SelectCascade(abs(posV.z));
     float4 posL = mul(float4(posW, 1.f), gLightViewProj[cascade]);
     posL /= posL.w;
+    if (posL.z > 1.0f)
+        return 1.0f;
 
     float2 uv = float2(posL.x * 0.5f + 0.5f, -posL.y * 0.5f + 0.5f);
     if (any(uv < 0.f) || any(uv > 1.f))
@@ -203,12 +216,15 @@ float4 PS(VertexOut pin) : SV_Target
         albedoSample = gAlbedoMap.Sample(gsamLinearClamp, uvGeo);
     }
 
-    //фон
-    if (depth >= 1.f)
-        return float4(0.1f, 0.1f, 0.15f, 1.f);
-
-    //Восстановление позиции из глубины
     float2 ndcXY = uvGeo * float2(2.f, -2.f) + float2(-1.f, 1.f);
+    
+    if (depth >= 1.f)
+    {
+        float4 farRaw = mul(float4(ndcXY, 1.f, 1.f), gInvViewProj);
+        float3 viewDir = normalize(farRaw.xyz / farRaw.w - gEyePosW);
+        return float4(SkyColor(viewDir), 1.f);
+    }
+    
     float4 ndcPos = float4(ndcXY, depth, 1.f);
     float4 wpRaw = mul(ndcPos, gInvViewProj);
     float3 posW = wpRaw.xyz / wpRaw.w;
@@ -271,6 +287,13 @@ float4 PS(VertexOut pin) : SV_Target
     litColor.a = 1.f;
     
     litColor.rgb = litColor.rgb / (litColor.rgb + 1.f);
+    
+    {
+        float dist = length(posW - gEyePosW);
+        float fog = 1.0f - exp(-dist * kFogDensity);
+        float3 fogLinear = pow(SkyColor(float3(0.f, 0.f, 1.f)), gGamma);
+        litColor.rgb = lerp(litColor.rgb, fogLinear, fog);
+    }
 
     //Edge detection
     if (gEdgeDetection)

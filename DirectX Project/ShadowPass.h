@@ -16,6 +16,7 @@ class ShadowPass
 {
 public:
     float SplitLambda = 0.75f;
+    float MaxShadowDistance = 1000.0f;
 
     void Initialize(
         ID3D12Device* device,

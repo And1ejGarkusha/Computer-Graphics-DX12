@@ -225,6 +225,9 @@ void RenderingSystem::BuildPSOs(
     auto gsBB = d3dUtil::CompileShader(L"Shaders\\Billboard.hlsl", nullptr, "GS", "gs_5_0");
     auto psBB = d3dUtil::CompileShader(L"Shaders\\Billboard.hlsl", nullptr, "PS", "ps_5_0");
 
+    auto vsTerrain = d3dUtil::CompileShader(L"Shaders\\Terrain.hlsl", nullptr, "VS", "vs_5_0");
+    auto psTerrain = d3dUtil::CompileShader(L"Shaders\\Terrain.hlsl", nullptr, "PS", "ps_5_0");
+
     auto vsLit = d3dUtil::CompileShader(L"Shaders\\DeferredLighting.hlsl", nullptr, "VS", "vs_5_0");
     auto psLit = d3dUtil::CompileShader(L"Shaders\\DeferredLighting.hlsl", nullptr, "PS", "ps_5_0");
 
@@ -306,6 +309,34 @@ void RenderingSystem::BuildPSOs(
         ThrowIfFailed(device->CreateGraphicsPipelineState(
             &desc, IID_PPV_ARGS(mBillboardPSO.GetAddressOf())));
         mBillboardPSO->SetName(L"LOD2 Billboard PSO");
+    }
+
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+        desc.InputLayout = { mGeometryInputLayout.data(), (UINT)mGeometryInputLayout.size() };
+        desc.pRootSignature = geometryRootSig;
+        desc.VS = { reinterpret_cast<BYTE*>(vsTerrain->GetBufferPointer()), vsTerrain->GetBufferSize() };
+        desc.PS = { reinterpret_cast<BYTE*>(psTerrain->GetBufferPointer()), psTerrain->GetBufferSize() };
+        desc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        desc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        desc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        desc.SampleMask = UINT_MAX;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        fillGBufferRTVFormats(desc);
+        desc.SampleDesc.Count = 1;
+        desc.DSVFormat = depthStencilFormat;
+        ThrowIfFailed(device->CreateGraphicsPipelineState(
+            &desc, IID_PPV_ARGS(mTerrainPSO.GetAddressOf())));
+        mTerrainPSO->SetName(L"Terrain PSO");
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC wireDesc = desc;
+        D3D12_RASTERIZER_DESC wireRaster = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        wireRaster.FillMode = D3D12_FILL_MODE_WIREFRAME;
+        wireRaster.CullMode = D3D12_CULL_MODE_NONE;
+        wireDesc.RasterizerState = wireRaster;
+        ThrowIfFailed(device->CreateGraphicsPipelineState(
+            &wireDesc, IID_PPV_ARGS(mTerrainWireframePSO.GetAddressOf())));
+        mTerrainWireframePSO->SetName(L"Terrain PSO (wireframe)");
     }
 
     {

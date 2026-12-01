@@ -57,6 +57,7 @@ public:
     ID3D12PipelineState* GetGeometryLOD1PSO()  const { return mGeometryLOD1PSO.Get(); }
     ID3D12PipelineState* GetBillboardPSO()     const { return mBillboardPSO.Get(); }
     ID3D12PipelineState* GetLightingPSO()      const { return mLightingPSO.Get(); }
+    ID3D12PipelineState* GetTerrainPSO()       const { return mWireframeMode ? mTerrainWireframePSO.Get() : mTerrainPSO.Get(); }
     const GBuffer& GetGBuffer()                const { return mGBuffer; }
 
 private:
@@ -77,6 +78,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState>  mGeometryLOD1PSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>  mBillboardPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>  mLightingPSO;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  mTerrainPSO;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  mTerrainWireframePSO;
 
     bool mWireframeMode = false;
 

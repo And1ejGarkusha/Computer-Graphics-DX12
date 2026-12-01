@@ -9,6 +9,7 @@
 #include "ShadowMap.h"
 #include "ShadowPass.h"
 #include "Octree.h"
+#include "Terrain.h"
 #include <fstream>
 #include <random>
 #include <commctrl.h>
@@ -161,6 +162,11 @@ private:
 	void CreateChessboardTexture();
 	void BuildDepthSRV();
 
+	void BuildTerrain();
+	void SelectTerrainNodes(const BoundingFrustum& cameraFrustum);
+	void DrawTerrain(ID3D12GraphicsCommandList* cmdList);
+	void HandleTerrainInput(const GameTimer& gt);
+
 private:
 	std::vector<std::unique_ptr<FrameResource>> mFrameResources;
 	FrameResource* mCurrFrameResource = nullptr;
@@ -246,6 +252,24 @@ private:
 
 	bool mUseBeckmann = false;
 	bool mWasBDown = false;
+
+	static const UINT kTerrainNormalSrvSlot = 160;
+	Terrain     mTerrain;
+	RenderItem* mTerrainRitem = nullptr;
+	std::vector<const TerrainNode*> mTerrainNodes;
+	std::vector<const TerrainNode*> mTerrainShadowNodes;
+	TerrainSelectStats mTerrainStats;
+	TerrainSelectStats mTerrainStatsNoCull;
+	bool  mTerrainCulling = true;
+	bool  mTerrainLodColors = false;
+	bool  mTerrainSkirts = true;
+	bool  mTerrainFreeze = false;
+	bool  mShowLegacyScene = false;
+	float mTerrainLodFactor = 2.0f;
+	XMFLOAT3        mSelectCamPos = { 0.0f, 0.0f, 0.0f };
+	BoundingFrustum mSelectFrustum;
+	bool mWasCDown = false, mWasLDown = false, mWasKDown = false, mWasFDown = false, mWasHDown = false;
+	bool mWasLBrDown = false, mWasRBrDown = false, mWasPgUpDown = false, mWasPgDnDown = false;
 };
 
 static float  s_GammaResult = 2.2f;
@@ -475,9 +499,10 @@ bool CrateApp::Initialize()
 	BuildShadersAndInputLayout();
 	BuildShapeGeometry();
 	BuildMaterials();
-	//LoadOBJModel("sponza.obj", "myModel");
-	LoadOBJModel("Cerberus_LP.obj", "1myModel");
+	LoadOBJModel("sponza.obj", "myModel");
+	//LoadOBJModel("Cerberus_LP.obj", "1myModel");
 	BuildRenderItems();
+	BuildTerrain();
 	BuildFrameResources();
 	BuildPSOs();
 	BuildOctree();
@@ -511,6 +536,8 @@ bool CrateApp::Initialize()
 	mCommandQueue->ExecuteCommandLists(_countof(cmdsLists), cmdsLists);
 	FlushCommandQueue();
 
+	mTerrain.ReleaseUploadBuffers();
+
 	return true;
 }
 
@@ -518,7 +545,7 @@ void CrateApp::OnResize()
 {
 	D3DApp::OnResize();
 
-	XMMATRIX P = XMMatrixPerspectiveFovLH(0.25f * MathHelper::Pi, AspectRatio(), 1.0f, 1000.0f);
+	XMMATRIX P = XMMatrixPerspectiveFovLH(0.25f * MathHelper::Pi, AspectRatio(), 1.0f, 5000.0f);
 	XMStoreFloat4x4(&mProj, P);
 
 	if (mSrvDescriptorHeap)
@@ -538,8 +565,31 @@ void CrateApp::Update(const GameTimer& gt)
 	OnKeyboardInput(gt);
 	UpdateCamera(gt);
 
-	char title[256];
-	if (!mLOD2Ritems.empty())
+	char title[512];
+	if (mTerrain.IsLoaded())
+	{
+		const TerrainSelectStats& s = mTerrainStats;
+		char levels[128] = {};
+		int off = 0;
+		for (int l = 0; l < mTerrain.Tree().NumLevels() && off < (int)sizeof(levels) - 8; ++l)
+			off += sprintf_s(levels + off, sizeof(levels) - off, l ? "/%d" : "%d", s.PerLevel[l]);
+
+		sprintf_s(title,
+			"Terrain | fps %.0f | DRAWN: %d nodes, %.1fk tris | no-cull: %d nodes, %.1fk tris | full detail: %.0fk tris"
+			" | per LOD %s | k[ ]=%.2f | Cull[C]:%s Skirts[K]:%s LODcol[L]:%s Freeze[F]:%s Wire[Z]:%s | speed %.0f",
+			1.0f / gt.DeltaTime(),
+			s.SelectedNodes, s.Triangles / 1000.0,
+			mTerrainStatsNoCull.SelectedNodes, mTerrainStatsNoCull.Triangles / 1000.0,
+			mTerrain.Tree().FullDetailTriangles() / 1000.0,
+			levels, mTerrainLodFactor,
+			mTerrainCulling ? "ON" : "OFF",
+			mTerrainSkirts ? "ON" : "OFF",
+			mTerrainLodColors ? "ON" : "OFF",
+			mTerrainFreeze ? "ON" : "OFF",
+			mRenderingSystem.IsWireframe() ? "ON" : "OFF",
+			mMoveSpeed);
+	}
+	else if (!mLOD2Ritems.empty())
 	{
 		auto* ri = mLOD2Ritems[0];
 		float hw = max(ri->WorldExtents.x, ri->WorldExtents.z);
@@ -614,7 +664,13 @@ void CrateApp::Draw(const GameTimer& gt)
 		frustum.Transform(frustum, invView);
 	}
 
-	if (mOctreeCullingEnabled)
+	SelectTerrainNodes(frustum);
+
+	if (!mShowLegacyScene)
+	{
+		mVisibleRitems.clear();
+	}
+	else if (mOctreeCullingEnabled)
 	{
 		static std::vector<UINT> visIdx;
 		mOctree.Query(frustum, visIdx);
@@ -678,6 +734,22 @@ void CrateApp::Draw(const GameTimer& gt)
 		*mCurrFrameResource,
 		[&](ID3D12GraphicsCommandList* cl, int, D3D12_GPU_DESCRIPTOR_HANDLE)
 		{
+			if (mTerrain.IsLoaded())
+			{
+				D3D12_GPU_VIRTUAL_ADDRESS objAddr =
+					objectCBResource->GetGPUVirtualAddress()
+					+ (UINT64)mTerrainRitem->ObjCBIndex * objCBSize;
+				cl->SetGraphicsRootConstantBufferView(ShadowPass::kRootObjCB, objAddr);
+				CD3DX12_GPU_DESCRIPTOR_HANDLE whiteTex(
+					mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(),
+					(INT)kDefaultDiffuseSlot, mCbvSrvDescriptorSize);
+				cl->SetGraphicsRootDescriptorTable(ShadowPass::kRootDiffuseTex, whiteTex);
+				mTerrain.DrawNodes(cl, mTerrainShadowNodes, mTerrainSkirts);
+			}
+
+			if (!mShowLegacyScene)
+				return;
+
 			for (const auto* ri : mOpaqueRitems)
 			{
 				auto vbv = ri->Geo->VertexBufferView();
@@ -736,6 +808,8 @@ void CrateApp::Draw(const GameTimer& gt)
 		mCommandList->SetPipelineState(mRenderingSystem.GetBillboardPSO());
 		DrawRenderItemsBillboard(mCommandList.Get(), mLOD2Ritems);
 	}
+
+	DrawTerrain(mCommandList.Get());
 
 	mRenderingSystem.EndGeometryPass(mCommandList.Get());
 
@@ -850,7 +924,7 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	mMainPassCB.RenderTargetSize = XMFLOAT2((float)mClientWidth, (float)mClientHeight);
 	mMainPassCB.InvRenderTargetSize = XMFLOAT2(1.0f / mClientWidth, 1.0f / mClientHeight);
 	mMainPassCB.NearZ = 1.0f;
-	mMainPassCB.FarZ = 1000.0f;
+	mMainPassCB.FarZ = 5000.0f;
 	mMainPassCB.TotalTime = gt.TotalTime();
 	mMainPassCB.DeltaTime = gt.DeltaTime();
 	mMainPassCB.AmbientLight = { 0.15f, 0.15f, 0.15f, 1.0f };
@@ -1664,8 +1738,8 @@ void CrateApp::LoadOBJModel(const std::string& filename, const std::string& mode
 		mMaterials[mat->Name] = std::move(mat);
 	}
 
-	const XMMATRIX world = XMMatrixScaling(0.2f, 0.2f, 0.2f);
-	//const XMMATRIX world = XMMatrixScaling(0.02f, 0.02f, 0.02f);
+	//const XMMATRIX world = XMMatrixScaling(0.2f, 0.2f, 0.2f);
+	const XMMATRIX world = XMMatrixScaling(0.02f, 0.02f, 0.02f);
 
 	for (const auto& drawArg : mesh.DrawArgs)
 	{
@@ -1868,6 +1942,8 @@ void CrateApp::OnKeyboardInput(const GameTimer& gt)
 			: "[BRDF] Beckmann Distribution: OFF (using GGX)\n");
 	}
 	mWasBDown = isBDown;
+
+	HandleTerrainInput(gt);
 }
 
 void CrateApp::UpdateCamera(const GameTimer& gt)
@@ -1896,7 +1972,9 @@ void CrateApp::UpdateObjectCBs(const GameTimer& gt)
 			ObjectConstants oc;
 			XMStoreFloat4x4(&oc.World, XMMatrixTranspose(XMLoadFloat4x4(&e->World)));
 			XMStoreFloat4x4(&oc.TexTransform, XMMatrixTranspose(XMLoadFloat4x4(&e->TexTransform)));
-			if (e->Mat && e->Mat->Name == "chessboard")
+			if (e.get() == mTerrainRitem)
+				oc.IsChessboard = (mTerrainLodColors ? 1 : 0);
+			else if (e->Mat && e->Mat->Name == "chessboard")
 				oc.IsChessboard = 1;
 			else if (e->Mat && e->Mat->Name.find("floor") != std::string::npos)
 				oc.IsChessboard = 2;
@@ -2410,4 +2488,152 @@ void CrateApp::LoadIBLTextures()
 
 		mTextures[tex->Name] = std::move(tex);
 	}
+}
+
+void CrateApp::BuildTerrain()
+{
+	std::string log;
+	const bool ok = mTerrain.Initialize(md3dDevice.Get(), mCommandList.Get(),
+		"terrain/terrain.ini",
+		mSrvDescriptorHeap.Get(), kTerrainNormalSrvSlot, mCbvSrvDescriptorSize, log);
+	OutputDebugStringA(log.c_str());
+	if (!ok)
+	{
+		MessageBoxA(nullptr, ("Terrain was not loaded:\n" + log).c_str(), "Terrain", MB_OK | MB_ICONWARNING);
+		mShowLegacyScene = true;
+		return;
+	}
+
+	int maxMatIndex = -1;
+	for (const auto& m : mMaterials)
+		maxMatIndex = (std::max)(maxMatIndex, m.second->MatCBIndex);
+
+	auto mat = std::make_unique<Material>();
+	mat->Name = "terrainMat";
+	mat->MatCBIndex = maxMatIndex + 1;
+	mat->DiffuseSrvHeapIndex = (int)kDefaultDiffuseSlot;
+	mat->NormalSrvHeapIndex = (int)kTerrainNormalSrvSlot;
+	mat->DispSrvHeapIndex = kDefaultDispSlot;
+	mat->RoughnessSrvHeapIndex = kDefaultRoughnessSlot;
+	mat->MetallicSrvHeapIndex = kDefaultMetallicSlot;
+	mat->AOSrvHeapIndex = kDefaultAOSlot;
+	mat->DiffuseAlbedo = XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f);
+	mat->FresnelR0 = XMFLOAT3(0.02f, 0.02f, 0.02f);
+	mat->Roughness = 0.9f;
+	mat->Metallic = 0.0f;
+	mat->DispScale = 0.0f;
+	mat->NumFramesDirty = gNumFrameResources;
+	Material* matPtr = mat.get();
+	mMaterials[mat->Name] = std::move(mat);
+
+	auto item = std::make_unique<RenderItem>();
+	item->ObjCBIndex = (UINT)mAllRitems.size();
+	item->NumFramesDirty = gNumFrameResources;
+	item->Mat = matPtr;
+	item->Geo = nullptr;
+	item->PrimitiveType = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+	item->World = MathHelper::Identity4x4();
+	const TerrainNode& root = mTerrain.Tree().Nodes()[0];
+	item->WorldBounds = root.Bounds;
+	item->WorldCenter = root.Bounds.Center;
+	item->WorldExtents = root.Bounds.Extents;
+	mTerrainRitem = item.get();
+	mAllRitems.push_back(std::move(item));
+
+	const float startX = -0.29f * mTerrain.Tree().SizeWorld();
+	const float startZ = -0.42f * mTerrain.Tree().SizeWorld();
+	mCameraPos = XMFLOAT3(startX, mTerrain.Tree().SampleHeightWorld(startX, startZ) + 150.0f, startZ);
+	mCameraYaw = 1.1f;
+	mCameraPitch = -0.15f;
+	mMoveSpeed = 40.0f;
+}
+
+void CrateApp::SelectTerrainNodes(const BoundingFrustum& cameraFrustum)
+{
+	if (!mTerrain.IsLoaded())
+		return;
+
+	if (!mTerrainFreeze)
+	{
+		mSelectCamPos = mEyePos;
+		mSelectFrustum = cameraFrustum;
+	}
+
+	TerrainSelectParams p;
+	p.CameraPos = mSelectCamPos;
+	p.Frustum = &mSelectFrustum;
+	p.LodDistanceFactor = mTerrainLodFactor;
+	p.Skirts = mTerrainSkirts;
+
+	p.FrustumCulling = false;
+	mTerrain.Tree().Select(p, mTerrainShadowNodes, mTerrainStatsNoCull);
+
+	p.FrustumCulling = mTerrainCulling;
+	mTerrain.Tree().Select(p, mTerrainNodes, mTerrainStats);
+}
+
+void CrateApp::DrawTerrain(ID3D12GraphicsCommandList* cmdList)
+{
+	if (!mTerrain.IsLoaded() || mTerrainNodes.empty())
+		return;
+
+	cmdList->SetPipelineState(mRenderingSystem.GetTerrainPSO());
+
+	const UINT objCBBytes = d3dUtil::CalcConstantBufferByteSize(sizeof(ObjectConstants));
+	const UINT matCBBytes = d3dUtil::CalcConstantBufferByteSize(sizeof(MaterialConstants));
+	const D3D12_GPU_VIRTUAL_ADDRESS objAddr =
+		mCurrFrameResource->ObjectCB->Resource()->GetGPUVirtualAddress()
+		+ (UINT64)mTerrainRitem->ObjCBIndex * objCBBytes;
+	const D3D12_GPU_VIRTUAL_ADDRESS matAddr =
+		mCurrFrameResource->MaterialCB->Resource()->GetGPUVirtualAddress()
+		+ (UINT64)mTerrainRitem->Mat->MatCBIndex * matCBBytes;
+
+	const D3D12_GPU_DESCRIPTOR_HANDLE heapStart = mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart();
+	const Material* m = mTerrainRitem->Mat;
+	cmdList->SetGraphicsRootConstantBufferView(kRootObjCB, objAddr);
+	cmdList->SetGraphicsRootConstantBufferView(kRootMatCB, matAddr);
+	cmdList->SetGraphicsRootDescriptorTable(kRootDiffuse, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->DiffuseSrvHeapIndex, mCbvSrvDescriptorSize));
+	cmdList->SetGraphicsRootDescriptorTable(kRootNormal, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->NormalSrvHeapIndex, mCbvSrvDescriptorSize));
+	cmdList->SetGraphicsRootDescriptorTable(kRootDisplace, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->DispSrvHeapIndex, mCbvSrvDescriptorSize));
+	cmdList->SetGraphicsRootDescriptorTable(kRootRoughness, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->RoughnessSrvHeapIndex, mCbvSrvDescriptorSize));
+	cmdList->SetGraphicsRootDescriptorTable(kRootMetallic, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->MetallicSrvHeapIndex, mCbvSrvDescriptorSize));
+
+	mTerrain.DrawNodes(cmdList, mTerrainNodes, mTerrainSkirts);
+}
+
+void CrateApp::HandleTerrainInput(const GameTimer&)
+{
+	auto pressed = [](int vk, bool& wasDown)
+		{
+			const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+			const bool edge = down && !wasDown;
+			wasDown = down;
+			return edge;
+		};
+
+	if (pressed('C', mWasCDown))
+	{
+		mTerrainCulling = !mTerrainCulling;
+		OutputDebugStringA(mTerrainCulling ? "[Terrain] frustum culling: ON\n" : "[Terrain] frustum culling: OFF\n");
+	}
+	if (pressed('L', mWasLDown))
+	{
+		mTerrainLodColors = !mTerrainLodColors;
+		if (mTerrainRitem)
+			mTerrainRitem->NumFramesDirty = gNumFrameResources;
+	}
+	if (pressed('K', mWasKDown))
+		mTerrainSkirts = !mTerrainSkirts;
+	if (pressed('F', mWasFDown))
+		mTerrainFreeze = !mTerrainFreeze;
+	if (pressed('H', mWasHDown))
+		mShowLegacyScene = !mShowLegacyScene;
+	if (pressed(VK_OEM_4, mWasLBrDown))
+		mTerrainLodFactor = (std::max)(1.0f, mTerrainLodFactor - 0.25f);
+	if (pressed(VK_OEM_6, mWasRBrDown))
+		mTerrainLodFactor = (std::min)(8.0f, mTerrainLodFactor + 0.25f);
+	if (pressed(VK_PRIOR, mWasPgUpDown))
+		mMoveSpeed = (std::min)(mMoveSpeed * 2.0f, 640.0f);
+	if (pressed(VK_NEXT, mWasPgDnDown))
+		mMoveSpeed = (std::max)(mMoveSpeed * 0.5f, 1.25f);
 }

@@ -22,7 +22,7 @@ void ShadowPass::UpdateCascades(
     const XMFLOAT3& lightDirW)
 {
     const float nearZ = passConstants.NearZ;
-    const float farZ = passConstants.FarZ;
+    const float farZ = (std::min)(passConstants.FarZ, MaxShadowDistance);
 
     for (int i = 1; i <= NUM_CASCADES; ++i)
     {

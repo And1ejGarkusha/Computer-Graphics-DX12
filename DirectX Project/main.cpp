@@ -10,6 +10,7 @@
 #include "ShadowPass.h"
 #include "Octree.h"
 #include "Terrain.h"
+#include "VoxelTerrain.h"
 #include <fstream>
 #include <random>
 #include <commctrl.h>
@@ -167,6 +168,9 @@ private:
 	void DrawTerrain(ID3D12GraphicsCommandList* cmdList);
 	void HandleTerrainInput(const GameTimer& gt);
 
+	void BuildVoxelTerrain();
+	void DrawVoxelTerrain(ID3D12GraphicsCommandList* cmdList);
+
 private:
 	std::vector<std::unique_ptr<FrameResource>> mFrameResources;
 	FrameResource* mCurrFrameResource = nullptr;
@@ -254,6 +258,9 @@ private:
 	bool mWasBDown = false;
 
 	static const UINT kTerrainNormalSrvSlot = 160;
+	static const UINT kVoxelAlbedoArraySrvSlot = 161;
+	static const UINT kVoxelNormalArraySrvSlot = 162;
+
 	Terrain     mTerrain;
 	RenderItem* mTerrainRitem = nullptr;
 	std::vector<const TerrainNode*> mTerrainNodes;
@@ -270,6 +277,15 @@ private:
 	BoundingFrustum mSelectFrustum;
 	bool mWasCDown = false, mWasLDown = false, mWasKDown = false, mWasFDown = false, mWasHDown = false;
 	bool mWasLBrDown = false, mWasRBrDown = false, mWasPgUpDown = false, mWasPgDnDown = false;
+
+	// Marching Cubes Voxel Terrain
+	VoxelTerrain mVoxelTerrain;
+	RenderItem* mVoxelTerrainRitem = nullptr;
+	bool  mUseVoxelTerrain = true;
+	bool  mVoxelFlatNormals = false;
+	bool  mVoxelTriplanarDebug = false;
+	bool  mWasTDown = false, mWasVDown = false, mWasPDown = false;
+	float mBrushCooldown = 0.0f;
 };
 
 static float  s_GammaResult = 2.2f;
@@ -469,6 +485,7 @@ CrateApp::~CrateApp()
 {
 	if (md3dDevice != nullptr)
 		FlushCommandQueue();
+	mVoxelTerrain.Shutdown();
 }
 
 bool CrateApp::Initialize()
@@ -500,9 +517,9 @@ bool CrateApp::Initialize()
 	BuildShapeGeometry();
 	BuildMaterials();
 	LoadOBJModel("sponza.obj", "myModel");
-	//LoadOBJModel("Cerberus_LP.obj", "1myModel");
 	BuildRenderItems();
 	BuildTerrain();
+	BuildVoxelTerrain();
 	BuildFrameResources();
 	BuildPSOs();
 	BuildOctree();
@@ -565,8 +582,44 @@ void CrateApp::Update(const GameTimer& gt)
 	OnKeyboardInput(gt);
 	UpdateCamera(gt);
 
+	mCurrFrameResourceIndex = (mCurrFrameResourceIndex + 1) % gNumFrameResources;
+	mCurrFrameResource = mFrameResources[mCurrFrameResourceIndex].get();
+
+	if (mCurrFrameResource->Fence != 0 &&
+		mFence->GetCompletedValue() < mCurrFrameResource->Fence)
+	{
+		HANDLE ev = CreateEventEx(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
+		ThrowIfFailed(mFence->SetEventOnCompletion(mCurrFrameResource->Fence, ev));
+		WaitForSingleObject(ev, INFINITE);
+		CloseHandle(ev);
+	}
+
+	if (mUseVoxelTerrain)
+	{
+		mVoxelTerrain.Update(
+			mCameraPos,
+			mFence->GetCompletedValue(),
+			mCurrentFence + 1,
+			mTerrainFreeze);
+	}
+
 	char title[512];
-	if (mTerrain.IsLoaded())
+	if (mUseVoxelTerrain)
+	{
+		const VoxelTerrainStats& vs = mVoxelTerrain.Stats();
+		sprintf_s(title,
+			"Marching Cubes | fps %.0f | chunks vis:%d/%d (pending:%d) | tris: %.1fk / %.1fk | Normals[V]:%s | TriplanarDebug[P]:%s | Brush[U:Dig / J:Add] | Cull[C]:%s | Freeze[F]:%s | Wire[Z]:%s | speed %.0f",
+			1.0f / gt.DeltaTime(),
+			vs.VisibleChunks, vs.NonEmptyChunks, vs.PendingChunks,
+			vs.DrawnTriangles / 1000.0, vs.LoadedTriangles / 1000.0,
+			mVoxelFlatNormals ? "FLAT" : "SMOOTH",
+			mVoxelTriplanarDebug ? "ON" : "OFF",
+			mTerrainCulling ? "ON" : "OFF",
+			mTerrainFreeze ? "ON" : "OFF",
+			mRenderingSystem.IsWireframe() ? "ON" : "OFF",
+			mMoveSpeed);
+	}
+	else if (mTerrain.IsLoaded())
 	{
 		const TerrainSelectStats& s = mTerrainStats;
 		char levels[128] = {};
@@ -589,43 +642,16 @@ void CrateApp::Update(const GameTimer& gt)
 			mRenderingSystem.IsWireframe() ? "ON" : "OFF",
 			mMoveSpeed);
 	}
-	else if (!mLOD2Ritems.empty())
-	{
-		auto* ri = mLOD2Ritems[0];
-		float hw = max(ri->WorldExtents.x, ri->WorldExtents.z);
-		float hh = ri->WorldExtents.y;
-		sprintf_s(title,
-			"DX12 - fps: %.1f | LOD0: %zu | LOD1: %zu | BB: %zu | vis: %zu/%zu | BB[0] hw=%.2f hh=%.2f cx=%.1f cy=%.1f cz=%.1f",
-			1.0f / gt.DeltaTime(),
-			mLOD0Ritems.size(), mLOD1Ritems.size(), mLOD2Ritems.size(),
-			mVisibleRitems.size(), mOpaqueRitems.size(),
-			hw, hh,
-			ri->WorldCenter.x, ri->WorldCenter.y, ri->WorldCenter.z);
-	}
 	else
 	{
 		sprintf_s(title,
-			"DX12 - fps: %.1f | LOD0: %zu | LOD1: %zu | BB: %zu | vis: %zu/%zu | FC: %s | Oct: %s",
+			"DX12 - fps: %.1f | LOD0: %zu | LOD1: %zu | BB: %zu | vis: %zu/%zu",
 			1.0f / gt.DeltaTime(),
 			mLOD0Ritems.size(), mLOD1Ritems.size(), mLOD2Ritems.size(),
-			mVisibleRitems.size(), mOpaqueRitems.size(),
-			mFrustumCullingEnabled ? "ON" : "OFF",
-			mOctreeCullingEnabled ? "ON" : "OFF");
+			mVisibleRitems.size(), mOpaqueRitems.size());
 	}
 
 	SetWindowTextA(mhMainWnd, title);
-
-	mCurrFrameResourceIndex = (mCurrFrameResourceIndex + 1) % gNumFrameResources;
-	mCurrFrameResource = mFrameResources[mCurrFrameResourceIndex].get();
-
-	if (mCurrFrameResource->Fence != 0 &&
-		mFence->GetCompletedValue() < mCurrFrameResource->Fence)
-	{
-		HANDLE ev = CreateEventEx(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
-		ThrowIfFailed(mFence->SetEventOnCompletion(mCurrFrameResource->Fence, ev));
-		WaitForSingleObject(ev, INFINITE);
-		CloseHandle(ev);
-	}
 
 	AnimateMaterials(gt);
 	UpdateObjectCBs(gt);
@@ -656,6 +682,15 @@ void CrateApp::Draw(const GameTimer& gt)
 	ThrowIfFailed(mCommandList->Reset(cmdListAlloc.Get(),
 		mRenderingSystem.GetGeometryPSO()));
 
+	if (mUseVoxelTerrain)
+	{
+		mVoxelTerrain.ProcessUploadQueue(
+			md3dDevice.Get(),
+			mCommandList.Get(),
+			mCurrentFence + 1,
+			6);
+	}
+
 	BoundingFrustum frustum;
 	BoundingFrustum::CreateFromMatrix(frustum, XMLoadFloat4x4(&mProj));
 	{
@@ -664,7 +699,19 @@ void CrateApp::Draw(const GameTimer& gt)
 		frustum.Transform(frustum, invView);
 	}
 
-	SelectTerrainNodes(frustum);
+	if (mUseVoxelTerrain)
+	{
+		if (!mTerrainFreeze)
+		{
+			mSelectCamPos = mEyePos;
+			mSelectFrustum = frustum;
+		}
+		mVoxelTerrain.SelectVisibleChunks(mSelectFrustum, mTerrainCulling);
+	}
+	else
+	{
+		SelectTerrainNodes(frustum);
+	}
 
 	if (!mShowLegacyScene)
 	{
@@ -690,13 +737,6 @@ void CrateApp::Draw(const GameTimer& gt)
 	else
 	{
 		mVisibleRitems = mOpaqueRitems;
-	}
-
-	static int debugFrameCounter = 0;
-	if (++debugFrameCounter % 60 == 0)
-	{
-		OutputDebugStringA(("Visible: " + std::to_string(mVisibleRitems.size()) +
-			" of " + std::to_string(mOpaqueRitems.size()) + "\n").c_str());
 	}
 
 	mLOD0Ritems.clear(); mLOD1Ritems.clear(); mLOD2Ritems.clear();
@@ -734,7 +774,19 @@ void CrateApp::Draw(const GameTimer& gt)
 		*mCurrFrameResource,
 		[&](ID3D12GraphicsCommandList* cl, int, D3D12_GPU_DESCRIPTOR_HANDLE)
 		{
-			if (mTerrain.IsLoaded())
+			if (mUseVoxelTerrain)
+			{
+				D3D12_GPU_VIRTUAL_ADDRESS objAddr =
+					objectCBResource->GetGPUVirtualAddress()
+					+ (UINT64)mVoxelTerrainRitem->ObjCBIndex * objCBSize;
+				cl->SetGraphicsRootConstantBufferView(ShadowPass::kRootObjCB, objAddr);
+				CD3DX12_GPU_DESCRIPTOR_HANDLE whiteTex(
+					mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(),
+					(INT)kDefaultDiffuseSlot, mCbvSrvDescriptorSize);
+				cl->SetGraphicsRootDescriptorTable(ShadowPass::kRootDiffuseTex, whiteTex);
+				mVoxelTerrain.DrawShadowChunks(cl, mCameraPos, mShadowPass.MaxShadowDistance);
+			}
+			else if (mTerrain.IsLoaded())
 			{
 				D3D12_GPU_VIRTUAL_ADDRESS objAddr =
 					objectCBResource->GetGPUVirtualAddress()
@@ -752,6 +804,8 @@ void CrateApp::Draw(const GameTimer& gt)
 
 			for (const auto* ri : mOpaqueRitems)
 			{
+				if (ri->Geo == nullptr) continue;
+
 				auto vbv = ri->Geo->VertexBufferView();
 				auto ibv = ri->Geo->IndexBufferView();
 				cl->IASetVertexBuffers(0, 1, &vbv);
@@ -790,10 +844,7 @@ void CrateApp::Draw(const GameTimer& gt)
 
 	if (!mLOD0Ritems.empty())
 	{
-		mCommandList->SetPipelineState(
-			mRenderingSystem.IsWireframe()
-			? mRenderingSystem.GetGeometryPSO()
-			: mRenderingSystem.GetGeometryPSO());
+		mCommandList->SetPipelineState(mRenderingSystem.GetGeometryPSO());
 		DrawRenderItems(mCommandList.Get(), mLOD0Ritems);
 	}
 
@@ -809,7 +860,10 @@ void CrateApp::Draw(const GameTimer& gt)
 		DrawRenderItemsBillboard(mCommandList.Get(), mLOD2Ritems);
 	}
 
-	DrawTerrain(mCommandList.Get());
+	if (mUseVoxelTerrain)
+		DrawVoxelTerrain(mCommandList.Get());
+	else
+		DrawTerrain(mCommandList.Get());
 
 	mRenderingSystem.EndGeometryPass(mCommandList.Get());
 
@@ -929,17 +983,17 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	mMainPassCB.DeltaTime = gt.DeltaTime();
 	mMainPassCB.AmbientLight = { 0.15f, 0.15f, 0.15f, 1.0f };
 
-	//Directional light
-	mMainPassCB.Lights[0].Direction = { -1.0f, -1.0f, 0.0f };
-	mMainPassCB.Lights[0].Strength = { 6.0f,  6.0f,  6.0f };
+	// Directional light
+	mMainPassCB.Lights[0].Direction = { -0.8f, -0.7f, 0.35f };
+	mMainPassCB.Lights[0].Strength = { 6.0f,  5.8f,  5.5f };
 
-	//Point light
+	// Point light
 	mMainPassCB.Lights[1].Position = { 15.0f, 1.5f, 0.0f };
 	mMainPassCB.Lights[1].Strength = { 5.0f, 0.0f, 0.0f };
 	mMainPassCB.Lights[1].FalloffStart = 3.0f;
 	mMainPassCB.Lights[1].FalloffEnd = 8.0f;
 
-	//Spot light
+	// Spot light (flashlight)
 	{
 		int idx = NUM_DIR_LIGHTS + NUM_POINT_LIGHTS;
 		XMFLOAT3 forward;
@@ -1738,7 +1792,6 @@ void CrateApp::LoadOBJModel(const std::string& filename, const std::string& mode
 		mMaterials[mat->Name] = std::move(mat);
 	}
 
-	//const XMMATRIX world = XMMatrixScaling(0.2f, 0.2f, 0.2f);
 	const XMMATRIX world = XMMatrixScaling(0.02f, 0.02f, 0.02f);
 
 	for (const auto& drawArg : mesh.DrawArgs)
@@ -1859,42 +1912,22 @@ void CrateApp::OnKeyboardInput(const GameTimer& gt)
 
 	bool is1Down = (GetAsyncKeyState('1') & 0x8000) != 0;
 	if (is1Down && !mWas1Down)
-	{
 		mEdgeDetection = !mEdgeDetection;
-		OutputDebugStringA(mEdgeDetection
-			? "[PostFX] Edge Detection: ON\n"
-			: "[PostFX] Edge Detection: OFF\n");
-	}
 	mWas1Down = is1Down;
 
 	bool is2Down = (GetAsyncKeyState('2') & 0x8000) != 0;
 	if (is2Down && !mWas2Down)
-	{
 		mVCRFilter = !mVCRFilter;
-		OutputDebugStringA(mVCRFilter
-			? "[PostFX] VCR Filter: ON\n"
-			: "[PostFX] VCR Filter: OFF\n");
-	}
 	mWas2Down = is2Down;
 
 	bool isNDown = (GetAsyncKeyState('N') & 0x8000) != 0;
 	if (isNDown && !mWasNDown)
-	{
 		mFrustumCullingEnabled = !mFrustumCullingEnabled;
-		OutputDebugStringA(mFrustumCullingEnabled
-			? "[Culling] Simple frustum culling: ON\n"
-			: "[Culling] Simple frustum culling: OFF\n");
-	}
 	mWasNDown = isNDown;
 
 	bool isMDown = (GetAsyncKeyState('M') & 0x8000) != 0;
 	if (isMDown && !mWasMDown)
-	{
 		mOctreeCullingEnabled = !mOctreeCullingEnabled;
-		OutputDebugStringA(mOctreeCullingEnabled
-			? "[Culling] Octree frustum culling: ON\n"
-			: "[Culling] Octree frustum culling: OFF\n");
-	}
 	mWasMDown = isMDown;
 
 	bool isGDown = (GetAsyncKeyState('G') & 0x8000) != 0;
@@ -1913,35 +1946,50 @@ void CrateApp::OnKeyboardInput(const GameTimer& gt)
 			XMFLOAT3 col = kSpotColors[mNextSpotColorIdx % _countof(kSpotColors)];
 			++mNextSpotColorIdx;
 
-			XMFLOAT3 fwd = {
-				cosf(mCameraYaw) * cosf(mCameraPitch),
-				sinf(mCameraPitch),
-				sinf(mCameraYaw) * cosf(mCameraPitch)
-			};
-
 			FiredSpotLight fs;
 			fs.Position = mCameraPos;
-			fs.Velocity = { fwd.x * kSpotSpeed, fwd.y * kSpotSpeed, fwd.z * kSpotSpeed };
-			fs.BaseDir = fwd;
+			fs.Velocity = { forward.x * kSpotSpeed, forward.y * kSpotSpeed, forward.z * kSpotSpeed };
+			fs.BaseDir = forward;
 			fs.Age = 0.0f;
 			fs.RotAngle = 0.0f;
 			fs.Color = col;
 			mFiredSpots.push_back(fs);
-
-			OutputDebugStringA("[Spotlight] Fired!\n");
 		}
 	}
 	mWasGDown = isGDown;
 
 	bool isBDown = (GetAsyncKeyState('B') & 0x8000) != 0;
 	if (isBDown && !mWasBDown)
-	{
 		mUseBeckmann = !mUseBeckmann;
-		OutputDebugStringA(mUseBeckmann
-			? "[BRDF] Beckmann Distribution: ON\n"
-			: "[BRDF] Beckmann Distribution: OFF (using GGX)\n");
-	}
 	mWasBDown = isBDown;
+
+	mBrushCooldown = (std::max)(0.0f, mBrushCooldown - gt.DeltaTime());
+	if (mUseVoxelTerrain && mBrushCooldown <= 0.0f)
+	{
+		bool digDown = (GetAsyncKeyState('U') & 0x8000) != 0;
+		bool addDown = (GetAsyncKeyState('J') & 0x8000) != 0;
+		if (digDown || addDown)
+		{
+			XMFLOAT3 hitPos;
+			if (mVoxelTerrain.RaycastSurface(mCameraPos, forward, 140.0f, hitPos))
+			{
+				const float brushRadius = 7.5f;
+				if (digDown)
+				{
+					mVoxelTerrain.ApplyBrushEdit(hitPos, brushRadius, +14.0f);
+				}
+				else
+				{
+					XMFLOAT3 buildCenter(
+						hitPos.x - forward.x * (brushRadius * 0.35f),
+						hitPos.y - forward.y * (brushRadius * 0.35f),
+						hitPos.z - forward.z * (brushRadius * 0.35f));
+					mVoxelTerrain.ApplyBrushEdit(buildCenter, brushRadius, -14.0f);
+				}
+			}
+			mBrushCooldown = 0.08f;
+		}
+	}
 
 	HandleTerrainInput(gt);
 }
@@ -1972,7 +2020,9 @@ void CrateApp::UpdateObjectCBs(const GameTimer& gt)
 			ObjectConstants oc;
 			XMStoreFloat4x4(&oc.World, XMMatrixTranspose(XMLoadFloat4x4(&e->World)));
 			XMStoreFloat4x4(&oc.TexTransform, XMMatrixTranspose(XMLoadFloat4x4(&e->TexTransform)));
-			if (e.get() == mTerrainRitem)
+			if (e.get() == mVoxelTerrainRitem)
+				oc.IsChessboard = (mVoxelTriplanarDebug ? 1 : 0) | (mVoxelFlatNormals ? 2 : 0);
+			else if (e.get() == mTerrainRitem)
 				oc.IsChessboard = (mTerrainLodColors ? 1 : 0);
 			else if (e->Mat && e->Mat->Name == "chessboard")
 				oc.IsChessboard = 1;
@@ -2086,8 +2136,6 @@ void CrateApp::LoadTextureFromFile(const std::string& path,
 	const std::string& texName, int heapIndex,
 	bool isSRGB)
 {
-	OutputDebugStringA(("LoadTexture: [" + texName + "] path=[" + path + "] slot=" +
-		std::to_string(heapIndex) + "\n").c_str());
 	std::wstring wpath(path.begin(), path.end());
 	std::vector<uint8_t> tgaData;
 	int width, height;
@@ -2238,14 +2286,8 @@ void CrateApp::DrawRenderItems(ID3D12GraphicsCommandList* cmdList,
 
 	for (const auto* ri : ritems)
 	{
-		static bool printed = false;
-		if (!printed) {
-			OutputDebugStringA(("Mat: " + ri->Mat->Name +
-				" diffuse=" + std::to_string(ri->Mat->DiffuseSrvHeapIndex) +
-				" rough=" + std::to_string(ri->Mat->RoughnessSrvHeapIndex) +
-				" metal=" + std::to_string(ri->Mat->MetallicSrvHeapIndex) + "\n").c_str());
-			printed = true;
-		}
+		if (ri->Geo == nullptr) continue;
+
 		auto vbv = ri->Geo->VertexBufferView();
 		auto ibv = ri->Geo->IndexBufferView();
 		cmdList->IASetVertexBuffers(0, 1, &vbv);
@@ -2300,6 +2342,8 @@ void CrateApp::DrawRenderItemsLOD1(ID3D12GraphicsCommandList* cmdList,
 
 	for (const auto* ri : ritems)
 	{
+		if (ri->Geo == nullptr) continue;
+
 		const bool  hasLOD1 = ri->LOD1IndexCount > 0;
 		const UINT  drawCount = hasLOD1 ? ri->LOD1IndexCount : ri->IndexCount;
 		const UINT  drawStart = hasLOD1 ? ri->LOD1StartIndexLocation : ri->StartIndexLocation;
@@ -2352,6 +2396,8 @@ void CrateApp::DrawRenderItemsBillboard(ID3D12GraphicsCommandList* cmdList,
 
 	for (const auto* ri : ritems)
 	{
+		if (ri->Geo == nullptr) continue;
+
 		auto vbv = ri->Geo->VertexBufferView();
 		cmdList->IASetVertexBuffers(0, 1, &vbv);
 		cmdList->IASetIndexBuffer(nullptr);
@@ -2498,11 +2544,7 @@ void CrateApp::BuildTerrain()
 		mSrvDescriptorHeap.Get(), kTerrainNormalSrvSlot, mCbvSrvDescriptorSize, log);
 	OutputDebugStringA(log.c_str());
 	if (!ok)
-	{
-		MessageBoxA(nullptr, ("Terrain was not loaded:\n" + log).c_str(), "Terrain", MB_OK | MB_ICONWARNING);
-		mShowLegacyScene = true;
 		return;
-	}
 
 	int maxMatIndex = -1;
 	for (const auto& m : mMaterials)
@@ -2539,12 +2581,54 @@ void CrateApp::BuildTerrain()
 	item->WorldExtents = root.Bounds.Extents;
 	mTerrainRitem = item.get();
 	mAllRitems.push_back(std::move(item));
+}
 
-	const float startX = -0.29f * mTerrain.Tree().SizeWorld();
-	const float startZ = -0.42f * mTerrain.Tree().SizeWorld();
-	mCameraPos = XMFLOAT3(startX, mTerrain.Tree().SampleHeightWorld(startX, startZ) + 150.0f, startZ);
-	mCameraYaw = 1.1f;
-	mCameraPitch = -0.15f;
+void CrateApp::BuildVoxelTerrain()
+{
+	mVoxelTerrain.Initialize(
+		md3dDevice.Get(),
+		mCommandList.Get(),
+		mSrvDescriptorHeap.Get(),
+		kVoxelAlbedoArraySrvSlot,
+		kVoxelNormalArraySrvSlot,
+		mCbvSrvDescriptorSize);
+
+	int maxMatIndex = -1;
+	for (const auto& m : mMaterials)
+		maxMatIndex = (std::max)(maxMatIndex, m.second->MatCBIndex);
+
+	auto mat = std::make_unique<Material>();
+	mat->Name = "voxelTerrainMat";
+	mat->MatCBIndex = maxMatIndex + 1;
+	mat->DiffuseSrvHeapIndex = (int)kVoxelAlbedoArraySrvSlot;
+	mat->NormalSrvHeapIndex = (int)kVoxelNormalArraySrvSlot;
+	mat->DispSrvHeapIndex = kDefaultDispSlot;
+	mat->RoughnessSrvHeapIndex = kDefaultRoughnessSlot;
+	mat->MetallicSrvHeapIndex = kDefaultMetallicSlot;
+	mat->AOSrvHeapIndex = kDefaultAOSlot;
+	mat->DiffuseAlbedo = XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f);
+	mat->FresnelR0 = XMFLOAT3(0.03f, 0.03f, 0.03f);
+	mat->Roughness = 0.85f;
+	mat->Metallic = 0.0f;
+	mat->DispScale = 0.0f;
+	mat->NumFramesDirty = gNumFrameResources;
+	Material* matPtr = mat.get();
+	mMaterials[mat->Name] = std::move(mat);
+
+	auto item = std::make_unique<RenderItem>();
+	item->ObjCBIndex = (UINT)mAllRitems.size();
+	item->NumFramesDirty = gNumFrameResources;
+	item->Mat = matPtr;
+	item->Geo = nullptr;
+	item->PrimitiveType = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+	item->World = MathHelper::Identity4x4();
+	item->WorldBounds = BoundingBox(XMFLOAT3(0, 0, 0), XMFLOAT3(1000.0f, 500.0f, 1000.0f));
+	item->WorldCenter = item->WorldBounds.Center;
+	item->WorldExtents = item->WorldBounds.Extents;
+	mVoxelTerrainRitem = item.get();
+	mAllRitems.push_back(std::move(item));
+
+	mCameraPos = mVoxelTerrain.FindSpawnPoint(mCameraYaw, mCameraPitch);
 	mMoveSpeed = 40.0f;
 }
 
@@ -2601,6 +2685,35 @@ void CrateApp::DrawTerrain(ID3D12GraphicsCommandList* cmdList)
 	mTerrain.DrawNodes(cmdList, mTerrainNodes, mTerrainSkirts);
 }
 
+void CrateApp::DrawVoxelTerrain(ID3D12GraphicsCommandList* cmdList)
+{
+	if (!mVoxelTerrainRitem)
+		return;
+
+	cmdList->SetPipelineState(mRenderingSystem.GetVoxelTerrainPSO());
+
+	const UINT objCBBytes = d3dUtil::CalcConstantBufferByteSize(sizeof(ObjectConstants));
+	const UINT matCBBytes = d3dUtil::CalcConstantBufferByteSize(sizeof(MaterialConstants));
+	const D3D12_GPU_VIRTUAL_ADDRESS objAddr =
+		mCurrFrameResource->ObjectCB->Resource()->GetGPUVirtualAddress()
+		+ (UINT64)mVoxelTerrainRitem->ObjCBIndex * objCBBytes;
+	const D3D12_GPU_VIRTUAL_ADDRESS matAddr =
+		mCurrFrameResource->MaterialCB->Resource()->GetGPUVirtualAddress()
+		+ (UINT64)mVoxelTerrainRitem->Mat->MatCBIndex * matCBBytes;
+
+	const D3D12_GPU_DESCRIPTOR_HANDLE heapStart = mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart();
+	const Material* m = mVoxelTerrainRitem->Mat;
+	cmdList->SetGraphicsRootConstantBufferView(kRootObjCB, objAddr);
+	cmdList->SetGraphicsRootConstantBufferView(kRootMatCB, matAddr);
+	cmdList->SetGraphicsRootDescriptorTable(kRootDiffuse, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->DiffuseSrvHeapIndex, mCbvSrvDescriptorSize));
+	cmdList->SetGraphicsRootDescriptorTable(kRootNormal, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->NormalSrvHeapIndex, mCbvSrvDescriptorSize));
+	cmdList->SetGraphicsRootDescriptorTable(kRootDisplace, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->DispSrvHeapIndex, mCbvSrvDescriptorSize));
+	cmdList->SetGraphicsRootDescriptorTable(kRootRoughness, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->RoughnessSrvHeapIndex, mCbvSrvDescriptorSize));
+	cmdList->SetGraphicsRootDescriptorTable(kRootMetallic, CD3DX12_GPU_DESCRIPTOR_HANDLE(heapStart, m->MetallicSrvHeapIndex, mCbvSrvDescriptorSize));
+
+	mVoxelTerrain.DrawVisibleChunks(cmdList);
+}
+
 void CrateApp::HandleTerrainInput(const GameTimer&)
 {
 	auto pressed = [](int vk, bool& wasDown)
@@ -2628,6 +2741,20 @@ void CrateApp::HandleTerrainInput(const GameTimer&)
 		mTerrainFreeze = !mTerrainFreeze;
 	if (pressed('H', mWasHDown))
 		mShowLegacyScene = !mShowLegacyScene;
+	if (pressed('T', mWasTDown) && mTerrain.IsLoaded())
+		mUseVoxelTerrain = !mUseVoxelTerrain;
+	if (pressed('V', mWasVDown))
+	{
+		mVoxelFlatNormals = !mVoxelFlatNormals;
+		if (mVoxelTerrainRitem)
+			mVoxelTerrainRitem->NumFramesDirty = gNumFrameResources;
+	}
+	if (pressed('P', mWasPDown))
+	{
+		mVoxelTriplanarDebug = !mVoxelTriplanarDebug;
+		if (mVoxelTerrainRitem)
+			mVoxelTerrainRitem->NumFramesDirty = gNumFrameResources;
+	}
 	if (pressed(VK_OEM_4, mWasLBrDown))
 		mTerrainLodFactor = (std::max)(1.0f, mTerrainLodFactor - 0.25f);
 	if (pressed(VK_OEM_6, mWasRBrDown))

@@ -33,8 +33,7 @@ public:
     void EndGeometryPass(ID3D12GraphicsCommandList* cmdList);
 
     void BeginLightingPass(ID3D12GraphicsCommandList* cmdList,
-        D3D12_CPU_DESCRIPTOR_HANDLE backBufferRTV,
-        D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+        D3D12_CPU_DESCRIPTOR_HANDLE sceneColorRTV,
         const D3D12_VIEWPORT& viewport,
         const D3D12_RECT& scissor);
 

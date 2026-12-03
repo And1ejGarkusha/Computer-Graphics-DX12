@@ -1,4 +1,5 @@
 #include "RenderingSystem.h"
+#include "TAAPass.h"
 #include "d3dUtil.h"
 
 void RenderingSystem::Initialize(
@@ -52,7 +53,8 @@ void RenderingSystem::BeginGeometryPass(
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtvs[GBuffer::NumRTs] = {
         mGBuffer.GetAlbedoRTV(),
-        mGBuffer.GetNormalRTV()
+        mGBuffer.GetNormalRTV(),
+        mGBuffer.GetVelocityRTV()
     };
 
     cmdList->RSSetViewports(1, &viewport);
@@ -72,14 +74,13 @@ void RenderingSystem::EndGeometryPass(ID3D12GraphicsCommandList* cmdList)
 
 void RenderingSystem::BeginLightingPass(
     ID3D12GraphicsCommandList* cmdList,
-    D3D12_CPU_DESCRIPTOR_HANDLE backBufferRTV,
-    D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+    D3D12_CPU_DESCRIPTOR_HANDLE sceneColorRTV,
     const D3D12_VIEWPORT& viewport,
     const D3D12_RECT& scissor)
 {
     float clearColor[] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    cmdList->ClearRenderTargetView(backBufferRTV, clearColor, 0, nullptr);
-    cmdList->OMSetRenderTargets(1, &backBufferRTV, true, &dsv);
+    cmdList->ClearRenderTargetView(sceneColorRTV, clearColor, 0, nullptr);
+    cmdList->OMSetRenderTargets(1, &sceneColorRTV, true, nullptr);
     cmdList->RSSetViewports(1, &viewport);
     cmdList->RSSetScissorRects(1, &scissor);
 
@@ -204,6 +205,8 @@ void RenderingSystem::BuildPSOs(
     DXGI_FORMAT            depthStencilFormat,
     ID3D12RootSignature* geometryRootSig)
 {
+    (void)backBufferFormat;
+
     mGeometryInputLayout =
     {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -239,6 +242,7 @@ void RenderingSystem::BuildPSOs(
             d.NumRenderTargets = GBuffer::NumRTs;
             d.RTVFormats[0] = GBuffer::AlbedoFormat;
             d.RTVFormats[1] = GBuffer::NormalFormat;
+            d.RTVFormats[2] = GBuffer::VelocityFormat;
         };
 
     {
@@ -388,11 +392,11 @@ void RenderingSystem::BuildPSOs(
         desc.SampleMask = UINT_MAX;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         desc.NumRenderTargets = 1;
-        desc.RTVFormats[0] = backBufferFormat;
+        desc.RTVFormats[0] = TAAPass::ColorFormat;
         desc.SampleDesc.Count = 1;
-        desc.DSVFormat = depthStencilFormat;
+        desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
         ThrowIfFailed(device->CreateGraphicsPipelineState(
             &desc, IID_PPV_ARGS(mLightingPSO.GetAddressOf())));
-        mLightingPSO->SetName(L"Lighting Pass PSO");
+        mLightingPSO->SetName(L"Lighting Pass PSO (HDR)");
     }
 }

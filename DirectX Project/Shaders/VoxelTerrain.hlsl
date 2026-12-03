@@ -8,9 +8,12 @@ SamplerState gsamAnisoWrap : register(s4);
 cbuffer cbPerObject : register(b0)
 {
     float4x4 gWorld;
+    float4x4 gPrevWorld;
     float4x4 gTexTransform;
     int gTerrainFlags;
-    float3 gPad;
+    float gBillboardHalfW;
+    float gBillboardHalfH;
+    float gObjPad;
 };
 
 cbuffer cbPass : register(b1)
@@ -29,8 +32,40 @@ cbuffer cbPass : register(b1)
     float gFarZ;
     float gTotalTime;
     float gDeltaTime;
+
     float4 gAmbientLight;
     float4 gLightsPad[48];
+
+    float4x4 gLightViewProj[4];
+    float4 gCascadeSplits;
+
+    float gGamma;
+    float3 gGammaPad;
+
+    int gEdgeDetection;
+    int gVCRFilter;
+    int gNumActiveSpotLights;
+    int gPostFXPad;
+
+    int gUseBeckmann;
+    int3 gUseBeckmannPad;
+
+    float4x4 gUnjitteredViewProj;
+    float4x4 gPrevUnjitteredViewProj;
+    float3 gPrevEyePosW;
+    float gPrevTotalTime;
+    float2 gJitterUV;
+    float2 gPrevJitterUV;
+
+    float gTAABlendFactor;
+    int gTAAFirstFrame;
+    int gTAAEnableReprojection;
+    int gTAAEnableClamping;
+
+    int gTAAEnabled;
+    int gVisualizeMotionVectors;
+    int gTAAClampMode;
+    int gTAAPad;
 };
 
 cbuffer cbMaterial : register(b2)
@@ -60,20 +95,27 @@ struct VertexOut
     float3 PosW : POSITION;
     float3 NormalW : NORMAL;
     float2 Color : COLOR;
+    float4 CurrPosH : TEXCOORD0;
+    float4 PrevPosH : TEXCOORD1;
 };
 
 struct GBufferOut
 {
     float4 Albedo : SV_Target0;
     float4 Normal : SV_Target1;
+    float2 Velocity : SV_Target2;
 };
 
 VertexOut VS(VertexIn vin)
 {
     VertexOut vout;
     float4 posW = mul(float4(vin.PosL, 1.0f), gWorld);
+    float4 prevPosW = mul(float4(vin.PosL, 1.0f), gPrevWorld);
+
     vout.PosW = posW.xyz;
     vout.PosH = mul(posW, gViewProj);
+    vout.CurrPosH = mul(posW, gUnjitteredViewProj);
+    vout.PrevPosH = mul(prevPosW, gPrevUnjitteredViewProj);
     vout.NormalW = mul(vin.NormalL, (float3x3) gWorld);
     vout.Color = vin.Color;
     return vout;
@@ -134,7 +176,7 @@ void SampleTriplanarLayer(
     float3 tnX = nrX.xyz * 2.0f - 1.0f;
     float3 tnY = nrY.xyz * 2.0f - 1.0f;
     float3 tnZ = nrZ.xyz * 2.0f - 1.0f;
-    
+
     tnX = float3(tnX.xy + N.zy, abs(tnX.z) * N.x);
     tnY = float3(tnY.xy + N.xz, abs(tnY.z) * N.y);
     tnZ = float3(tnZ.xy + N.xy, abs(tnZ.z) * N.z);
@@ -157,7 +199,7 @@ GBufferOut PS(VertexOut pin)
             N = flatN;
         }
     }
-    
+
     float3 blend = abs(N);
     blend = pow(blend, 4.0f);
     blend /= max(blend.x + blend.y + blend.z, 1e-5f);
@@ -170,7 +212,7 @@ GBufferOut PS(VertexOut pin)
     float2 ddxX = ddx(uvX), ddyX = ddy(uvX);
     float2 ddxY = ddx(uvY), ddyY = ddy(uvY);
     float2 ddxZ = ddx(uvZ), ddyZ = ddy(uvZ);
-    
+
     float nMacro = ValueNoise3D(pin.PosW * 0.025f) - 0.5f;
     float nTint = ValueNoise3D(pin.PosW * 0.07f + 17.3f);
     float macroMod = 0.84f + 0.32f * nTint;
@@ -242,8 +284,12 @@ GBufferOut PS(VertexOut pin)
     if (gTerrainFlags & 1)
         finalAlbedo = lerp(finalAlbedo, blend, 0.78f);
 
+    float2 currUV = (pin.CurrPosH.xy / pin.CurrPosH.w) * float2(0.5f, -0.5f) + 0.5f;
+    float2 prevUV = (pin.PrevPosH.xy / pin.PrevPosH.w) * float2(0.5f, -0.5f) + 0.5f;
+
     GBufferOut gout;
     gout.Albedo = float4(finalAlbedo, totalRough);
     gout.Normal = float4(finalN * 0.5f + 0.5f, gMetallic);
+    gout.Velocity = currUV - prevUV;
     return gout;
 }

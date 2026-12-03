@@ -63,11 +63,26 @@ cbuffer cbPass : register(b0)
     int gVCRFilter;
     int gNumActiveSpotLights;
     int gPostFXPad;
-    
+
     int gUseBeckmann;
-    int gUseBeckmannPad1;
-    int gUseBeckmannPad2;
-    int gUseBeckmannPad3;
+    int3 gUseBeckmannPad;
+
+    float4x4 gUnjitteredViewProj;
+    float4x4 gPrevUnjitteredViewProj;
+    float3 gPrevEyePosW;
+    float gPrevTotalTime;
+    float2 gJitterUV;
+    float2 gPrevJitterUV;
+
+    float gTAABlendFactor;
+    int gTAAFirstFrame;
+    int gTAAEnableReprojection;
+    int gTAAEnableClamping;
+
+    int gTAAEnabled;
+    int gVisualizeMotionVectors;
+    int gTAAClampMode;
+    int gTAAPad;
 };
 
 struct VertexOut
@@ -92,6 +107,12 @@ float3 SkyColor(float3 dir)
     const float3 horizon = float3(0.55f, 0.62f, 0.72f);
     const float3 zenith = float3(0.22f, 0.36f, 0.62f);
     return lerp(horizon, zenith, saturate(dir.y * 2.5f));
+}
+
+float3 SrgbSkyToLinearHDR(float3 srgb)
+{
+    float3 lin = pow(max(srgb, 0.0f), gGamma);
+    return lin / max(1.0f - lin, 1e-4f);
 }
 
 int SelectCascade(float viewDepth)
@@ -130,105 +151,33 @@ float CalcShadowFactor(float3 posW)
         {
             float2 off = float2(dx, dy) * gShadowTexelSize;
             shadow += gShadowMap.SampleCmpLevelZero(
-            gsamShadow, float3(uv + off, (float) cascade), posL.z - 0.003f);
+                gsamShadow, float3(uv + off, (float) cascade), posL.z - 0.003f);
         }
     const float taps = (float) ((2 * PCF_HALF + 1) * (2 * PCF_HALF + 1));
     return shadow / taps;
 }
 
-//Edge detection (Sobel)
-float ComputeSobelEdge(float2 uv)
-{
-    float2 d = gInvRenderTargetSize;
-    float lin[3][3];
-    [unroll]
-    for (int dy = 0; dy < 3; ++dy)
-    [unroll]
-        for (int dx = 0; dx < 3; ++dx)
-        {
-            float2 off = float2(dx - 1, dy - 1) * d;
-            float depth01 = gDepthMap.Sample(gsamLinearClamp, uv + off);
-            lin[dy][dx] = (gNearZ * gFarZ) / (gFarZ - depth01 * (gFarZ - gNearZ));
-        }
-
-    float gx = -lin[0][0] + lin[0][2] - 2 * lin[1][0] + 2 * lin[1][2] - lin[2][0] + lin[2][2];
-    float gy = -lin[0][0] - 2 * lin[0][1] - lin[0][2] + lin[2][0] + 2 * lin[2][1] + lin[2][2];
-    float edge = sqrt(gx * gx + gy * gy);
-
-    float centerDepth = max(lin[1][1], 0.001f);
-    edge = saturate(edge / (centerDepth * 0.1f));
-    return edge;
-}
-
-//VCR helpers
-float Hash21(float2 p)
-{
-    return frac(sin(dot(p, float2(127.1f, 311.7f))) * 43758.5453f);
-}
-
-float FilmGrain(float2 uv, float time)
-{
-    float frame = floor(time * 24.0f);
-    return Hash21(uv * gRenderTargetSize + frame) * 2.0f - 1.0f;
-}
-
-float VCRDistortX(float2 uv, float time)
-{
-    float slowBand = floor(uv.y * 8.0f + time * 0.8f);
-    float slowRand = Hash21(float2(slowBand, floor(time * 2.0f)));
-    float slowShift = (slowRand - 0.5f) * 0.03f;
-
-    float fastBand = floor(uv.y * 60.0f + time * 3.0f);
-    float fastRand = Hash21(float2(fastBand, floor(time * 8.0f)));
-    float fastShift = (fastRand > 0.88f) ? (fastRand - 0.88f) * 0.18f : 0.0f;
-
-    return slowShift + fastShift;
-}
-
 float4 PS(VertexOut pin) : SV_Target
 {
     float2 uvGeo = pin.TexC;
-    float2 uvFX = pin.TexC;
 
-    float2 chromaOffset = float2(0, 0);
-    if (gVCRFilter)
-    {
-        uvFX.x = frac(uvFX.x + VCRDistortX(uvFX, gTotalTime));
-        float2 fromCenter = uvFX - 0.5f;
-        float strength = length(fromCenter) * 0.006f + 0.0015f;
-        chromaOffset = float2(strength, 0.0f);
-    }
-    
-    float4 albedoSample;
+    float4 albedoSample = gAlbedoMap.Sample(gsamLinearClamp, uvGeo);
     float4 normalSample = gNormalMap.Sample(gsamLinearClamp, uvGeo);
     float depth = gDepthMap.Sample(gsamLinearClamp, uvGeo);
 
-    if (gVCRFilter)
-    {
-        float r = gAlbedoMap.Sample(gsamLinearClamp, uvFX + chromaOffset).r;
-        float g = gAlbedoMap.Sample(gsamLinearClamp, uvFX).g;
-        float b = gAlbedoMap.Sample(gsamLinearClamp, uvFX - chromaOffset).b;
-        float a = gAlbedoMap.Sample(gsamLinearClamp, uvFX).a;
-        albedoSample = float4(r, g, b, a);
-    }
-    else
-    {
-        albedoSample = gAlbedoMap.Sample(gsamLinearClamp, uvGeo);
-    }
-
     float2 ndcXY = uvGeo * float2(2.f, -2.f) + float2(-1.f, 1.f);
-    
+
     if (depth >= 1.f)
     {
         float4 farRaw = mul(float4(ndcXY, 1.f, 1.f), gInvViewProj);
         float3 viewDir = normalize(farRaw.xyz / farRaw.w - gEyePosW);
-        return float4(SkyColor(viewDir), 1.f);
+        return float4(SrgbSkyToLinearHDR(SkyColor(viewDir)), 1.f);
     }
-    
+
     float4 ndcPos = float4(ndcXY, depth, 1.f);
     float4 wpRaw = mul(ndcPos, gInvViewProj);
     float3 posW = wpRaw.xyz / wpRaw.w;
-    
+
     float3 albedo = albedoSample.rgb;
     float roughness = albedoSample.a;
     float3 normalW = normalize(normalSample.xyz * 2.0f - 1.0f);
@@ -236,9 +185,9 @@ float4 PS(VertexOut pin) : SV_Target
 
     float3 V = normalize(gEyePosW - posW);
     float3 N = normalW;
-    
+
     float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), albedo, metallic);
-    
+
     Material mat;
     mat.DiffuseAlbedo = float4(albedo, 1.f);
     mat.FresnelR0 = F0;
@@ -246,9 +195,9 @@ float4 PS(VertexOut pin) : SV_Target
     mat.Metallic = metallic;
 
     float3 shadowFactor = float3(CalcShadowFactor(posW), 1.f, 1.f);
-    
+
     float3 directResult = 0.0f;
-    
+
     bool useBeckmann = (bool) gUseBeckmann;
     for (int di = 0; di < NUM_DIR_LIGHTS; ++di)
         directResult += shadowFactor[di] * ComputeDirectionalLight(gLights[di], mat, N, V, useBeckmann);
@@ -264,15 +213,12 @@ float4 PS(VertexOut pin) : SV_Target
 
     float4 directLight = float4(directResult, 0.0f);
 
-    //IBL ambient
     float3 kS = FresnelSchlickRoughness(max(dot(N, V), 0.0f), F0, roughness);
     float3 kD = (1.0f - kS) * (1.0f - metallic);
 
-    //Diffuse IBL (irradiance map)
     float3 irradiance = gIrradianceMap.Sample(gsamLinearWrap, N).rgb;
     float3 diffuseIBL = kD * irradiance * albedo;
 
-    //Specular IBL
     float3 R = reflect(-V, N);
     const float MAX_REFLECTION_LOD = 7.0f;
     float3 prefilteredColor = gPrefilterMap.SampleLevel(
@@ -282,49 +228,16 @@ float4 PS(VertexOut pin) : SV_Target
     float3 specularIBL = prefilteredColor * (kS * brdfScale.x + brdfScale.y);
 
     float3 ambient = diffuseIBL + specularIBL;
-    
+
     float4 litColor = float4(ambient, 1.f) + directLight;
     litColor.a = 1.f;
-    
-    litColor.rgb = litColor.rgb / (litColor.rgb + 1.f);
-    
+
     {
         float dist = length(posW - gEyePosW);
         float fog = 1.0f - exp(-dist * kFogDensity);
-        float3 fogLinear = pow(SkyColor(float3(0.f, 0.f, 1.f)), gGamma);
-        litColor.rgb = lerp(litColor.rgb, fogLinear, fog);
+        float3 fogHDR = SrgbSkyToLinearHDR(SkyColor(float3(0.f, 0.f, 1.f)));
+        litColor.rgb = lerp(litColor.rgb, fogHDR, fog);
     }
-
-    //Edge detection
-    if (gEdgeDetection)
-    {
-        const int radius = 1;
-        float edge = 0.0f;
-        [unroll]
-        for (int ey = -radius; ey <= radius; ++ey)
-        [unroll]
-            for (int ex = -radius; ex <= radius; ++ex)
-            {
-                float2 off = float2(ex, ey) * gInvRenderTargetSize;
-                edge = max(edge, ComputeSobelEdge(uvGeo + off));
-            }
-        litColor.rgb = lerp(litColor.rgb, float3(0.f, 0.f, 0.f), edge * 0.97f);
-    }
-
-    //VCR
-    if (gVCRFilter)
-    {
-        float bandA = sin((uvFX.y * 6.0f - gTotalTime * 0.5f) * 6.28318f) * 0.5f + 0.5f;
-        float bandB = sin((uvFX.y * 18.0f + gTotalTime * 1.1f) * 6.28318f) * 0.5f + 0.5f;
-        litColor.rgb *= lerp(0.75f, 1.0f, lerp(bandA, bandB, 0.4f));
-        litColor.rgb += FilmGrain(pin.TexC, gTotalTime) * 0.035f;
-        litColor.rgb *= float3(0.96f, 0.98f, 1.04f);
-        float2 fc = pin.TexC - 0.5f;
-        litColor.rgb *= saturate(1.0f - dot(fc, fc) * 1.2f);
-    }
-
-    //Gamma correction
-    litColor.rgb = pow(max(litColor.rgb, 0.0001f), 1.0f / gGamma);
 
     return litColor;
 }

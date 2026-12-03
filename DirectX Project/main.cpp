@@ -11,8 +11,10 @@
 #include "Octree.h"
 #include "Terrain.h"
 #include "VoxelTerrain.h"
+#include "TAAPass.h"
 #include <fstream>
 #include <random>
+#include <cstring>
 #include <commctrl.h>
 #pragma comment(lib, "comctl32.lib")
 
@@ -39,9 +41,9 @@ struct FiredSpotLight
 	XMFLOAT3 Position;
 	XMFLOAT3 Velocity;
 	XMFLOAT3 BaseDir;
-	float     Age;
-	float     RotAngle;
-	XMFLOAT3  Color;
+	float    Age;
+	float    RotAngle;
+	XMFLOAT3 Color;
 };
 
 static const UINT kRootDiffuse = 0;
@@ -69,6 +71,7 @@ struct RenderItem
 	RenderItem() = default;
 
 	XMFLOAT4X4 World = MathHelper::Identity4x4();
+	XMFLOAT4X4 PrevWorld = MathHelper::Identity4x4();
 	XMFLOAT4X4 TexTransform = MathHelper::Identity4x4();
 
 	int  NumFramesDirty = gNumFrameResources;
@@ -110,9 +113,9 @@ public:
 	void SetGamma(float gamma) { mGamma = gamma; }
 
 private:
-	virtual void OnResize()                          override;
-	virtual void Update(const GameTimer& gt)         override;
-	virtual void Draw(const GameTimer& gt)           override;
+	virtual void OnResize()                  override;
+	virtual void Update(const GameTimer& gt) override;
+	virtual void Draw(const GameTimer& gt)   override;
 
 	virtual void OnMouseDown(WPARAM btnState, int x, int y) override;
 	virtual void OnMouseUp(WPARAM btnState, int x, int y)   override;
@@ -171,6 +174,22 @@ private:
 	void BuildVoxelTerrain();
 	void DrawVoxelTerrain(ID3D12GraphicsCommandList* cmdList);
 
+	void ApplyCameraPreset(int presetIdx);
+
+	static float Halton(uint32_t index, uint32_t base)
+	{
+		float f = 1.0f;
+		float r = 0.0f;
+		uint32_t i = index;
+		while (i > 0)
+		{
+			f /= static_cast<float>(base);
+			r += f * static_cast<float>(i % base);
+			i /= base;
+		}
+		return r;
+	}
+
 private:
 	std::vector<std::unique_ptr<FrameResource>> mFrameResources;
 	FrameResource* mCurrFrameResource = nullptr;
@@ -182,14 +201,15 @@ private:
 	ComPtr<ID3D12DescriptorHeap> mSrvDescriptorHeap = nullptr;
 
 	static const UINT kGBufferSrvBaseSlot = 150;
-	static const UINT kDepthSrvSlot = kGBufferSrvBaseSlot + 2;
-	static const UINT kShadowSrvSlot = kGBufferSrvBaseSlot + 3;
-	static const UINT kIrradianceSrvSlot = kGBufferSrvBaseSlot + 4;
-	static const UINT kPrefilterSrvSlot = kGBufferSrvBaseSlot + 5;
-	static const UINT kBrdfLutSrvSlot = kGBufferSrvBaseSlot + 6;
-	static const UINT kSpotLightBufSrvSlot = kGBufferSrvBaseSlot + 7;
+	static const UINT kDepthSrvSlot = kGBufferSrvBaseSlot + 3;
+	static const UINT kShadowSrvSlot = kGBufferSrvBaseSlot + 4;
+	static const UINT kIrradianceSrvSlot = kGBufferSrvBaseSlot + 5;
+	static const UINT kPrefilterSrvSlot = kGBufferSrvBaseSlot + 6;
+	static const UINT kBrdfLutSrvSlot = kGBufferSrvBaseSlot + 7;
+	static const UINT kSpotLightBufSrvSlot = kGBufferSrvBaseSlot + 8;
 
 	RenderingSystem mRenderingSystem;
+	TAAPass         mTAAPass;
 
 	ShadowMap  mShadowMap;
 	ShadowPass mShadowPass;
@@ -260,6 +280,9 @@ private:
 	static const UINT kTerrainNormalSrvSlot = 160;
 	static const UINT kVoxelAlbedoArraySrvSlot = 161;
 	static const UINT kVoxelNormalArraySrvSlot = 162;
+	static const UINT kSceneColorSrvSlot = 163;
+	static const UINT kTaaHistory0SrvSlot = 164;
+	static const UINT kTaaHistory1SrvSlot = 165;
 
 	Terrain     mTerrain;
 	RenderItem* mTerrainRitem = nullptr;
@@ -286,6 +309,40 @@ private:
 	bool  mVoxelTriplanarDebug = false;
 	bool  mWasTDown = false, mWasVDown = false, mWasPDown = false;
 	float mBrushCooldown = 0.0f;
+
+	// TAA state
+	bool     mTaaEnabled = true;
+	bool     mTaaReprojection = true;
+	bool     mTaaClamping = true;
+	int      mTaaClampMode = 0;
+	bool     mVisualizeMotionVectors = false;
+	bool     mTaaResetHistory = true;
+	uint32_t mTaaFrameIndex = 0;
+
+	XMFLOAT4X4 mPrevUnjitteredViewProj = MathHelper::Identity4x4();
+	XMFLOAT3   mPrevEyePos = { 0.0f, 0.0f, 0.0f };
+	float      mPrevTotalTime = 0.0f;
+	XMFLOAT2   mPrevJitterUV = { 0.0f, 0.0f };
+	bool       mPrevCameraValid = false;
+
+	RenderItem* mMovingBoxRitem = nullptr;
+	bool        mMovingObjectActive = true;
+	bool        mAnchorMovedThisFrame = false;
+	float       mMovingObjectTime = 0.0f;
+	XMFLOAT3    mMovingObjectAnchor = { 0.0f, 30.0f, 0.0f };
+	XMFLOAT3    mMovingObjectRight = { 1.0f, 0.0f, 0.0f };
+
+	struct CameraPreset
+	{
+		XMFLOAT3 Pos;
+		float Yaw;
+		float Pitch;
+	};
+	std::array<CameraPreset, 3> mCameraPresets = {};
+	int mActiveCameraPreset = 0;
+
+	bool mWas3Down = false, mWas4Down = false, mWas5Down = false, mWas6Down = false;
+	bool mWas7Down = false, mWas8Down = false, mWas9Down = false, mWas0Down = false;
 };
 
 static float  s_GammaResult = 2.2f;
@@ -535,6 +592,19 @@ bool CrateApp::Initialize()
 		kGBufferSrvBaseSlot,
 		mRootSignature.Get());
 
+	mTAAPass.Initialize(
+		md3dDevice.Get(),
+		mBackBufferFormat,
+		mClientWidth, mClientHeight,
+		mSrvDescriptorHeap.Get(),
+		kSceneColorSrvSlot,
+		kTaaHistory0SrvSlot,
+		kTaaHistory1SrvSlot,
+		mCbvSrvDescriptorSize);
+
+	mTaaResetHistory = true;
+	mPrevCameraValid = false;
+
 	BuildDepthSRV();
 
 	mShadowMap.Create(
@@ -573,7 +643,16 @@ void CrateApp::OnResize()
 			mSrvDescriptorHeap.Get(),
 			kGBufferSrvBaseSlot);
 
+		mTAAPass.OnResize(
+			md3dDevice.Get(),
+			mClientWidth, mClientHeight,
+			mSrvDescriptorHeap.Get(),
+			kSceneColorSrvSlot,
+			kTaaHistory0SrvSlot,
+			kTaaHistory1SrvSlot);
+
 		BuildDepthSRV();
+		mTaaResetHistory = true;
 	}
 }
 
@@ -603,53 +682,52 @@ void CrateApp::Update(const GameTimer& gt)
 			mTerrainFreeze);
 	}
 
-	char title[512];
-	if (mUseVoxelTerrain)
+	if (mMovingBoxRitem)
 	{
-		const VoxelTerrainStats& vs = mVoxelTerrain.Stats();
-		sprintf_s(title,
-			"Marching Cubes | fps %.0f | chunks vis:%d/%d (pending:%d) | tris: %.1fk / %.1fk | Normals[V]:%s | TriplanarDebug[P]:%s | Brush[U:Dig / J:Add] | Cull[C]:%s | Freeze[F]:%s | Wire[Z]:%s | speed %.0f",
-			1.0f / gt.DeltaTime(),
-			vs.VisibleChunks, vs.NonEmptyChunks, vs.PendingChunks,
-			vs.DrawnTriangles / 1000.0, vs.LoadedTriangles / 1000.0,
-			mVoxelFlatNormals ? "FLAT" : "SMOOTH",
-			mVoxelTriplanarDebug ? "ON" : "OFF",
-			mTerrainCulling ? "ON" : "OFF",
-			mTerrainFreeze ? "ON" : "OFF",
-			mRenderingSystem.IsWireframe() ? "ON" : "OFF",
-			mMoveSpeed);
-	}
-	else if (mTerrain.IsLoaded())
-	{
-		const TerrainSelectStats& s = mTerrainStats;
-		char levels[128] = {};
-		int off = 0;
-		for (int l = 0; l < mTerrain.Tree().NumLevels() && off < (int)sizeof(levels) - 8; ++l)
-			off += sprintf_s(levels + off, sizeof(levels) - off, l ? "/%d" : "%d", s.PerLevel[l]);
+		XMFLOAT4X4 oldPrev = mMovingBoxRitem->PrevWorld;
+		mMovingBoxRitem->PrevWorld = mMovingBoxRitem->World;
 
-		sprintf_s(title,
-			"Terrain | fps %.0f | DRAWN: %d nodes, %.1fk tris | no-cull: %d nodes, %.1fk tris | full detail: %.0fk tris"
-			" | per LOD %s | k[ ]=%.2f | Cull[C]:%s Skirts[K]:%s LODcol[L]:%s Freeze[F]:%s Wire[Z]:%s | speed %.0f",
-			1.0f / gt.DeltaTime(),
-			s.SelectedNodes, s.Triangles / 1000.0,
-			mTerrainStatsNoCull.SelectedNodes, mTerrainStatsNoCull.Triangles / 1000.0,
-			mTerrain.Tree().FullDetailTriangles() / 1000.0,
-			levels, mTerrainLodFactor,
-			mTerrainCulling ? "ON" : "OFF",
-			mTerrainSkirts ? "ON" : "OFF",
-			mTerrainLodColors ? "ON" : "OFF",
-			mTerrainFreeze ? "ON" : "OFF",
-			mRenderingSystem.IsWireframe() ? "ON" : "OFF",
-			mMoveSpeed);
+		if (mMovingObjectActive)
+			mMovingObjectTime += gt.DeltaTime();
+
+		float offset = std::sin(mMovingObjectTime * 1.5f) * 11.0f;
+		float rotY = mMovingObjectTime * 0.8f;
+		XMFLOAT3 pos(
+			mMovingObjectAnchor.x + mMovingObjectRight.x * offset,
+			mMovingObjectAnchor.y + mMovingObjectRight.y * offset,
+			mMovingObjectAnchor.z + mMovingObjectRight.z * offset);
+
+		XMMATRIX world = XMMatrixScaling(4.5f, 4.5f, 4.5f)
+			* XMMatrixRotationY(rotY)
+			* XMMatrixTranslation(pos.x, pos.y, pos.z);
+		XMStoreFloat4x4(&mMovingBoxRitem->World, world);
+
+		if (mAnchorMovedThisFrame)
+		{
+			mMovingBoxRitem->PrevWorld = mMovingBoxRitem->World;
+			mAnchorMovedThisFrame = false;
+		}
+
+		if (std::memcmp(&oldPrev, &mMovingBoxRitem->PrevWorld, sizeof(XMFLOAT4X4)) != 0 ||
+			std::memcmp(&mMovingBoxRitem->PrevWorld, &mMovingBoxRitem->World, sizeof(XMFLOAT4X4)) != 0)
+		{
+			mMovingBoxRitem->NumFramesDirty = gNumFrameResources;
+		}
 	}
-	else
-	{
-		sprintf_s(title,
-			"DX12 - fps: %.1f | LOD0: %zu | LOD1: %zu | BB: %zu | vis: %zu/%zu",
-			1.0f / gt.DeltaTime(),
-			mLOD0Ritems.size(), mLOD1Ritems.size(), mLOD2Ritems.size(),
-			mVisibleRitems.size(), mOpaqueRitems.size());
-	}
+
+	char title[512];
+	sprintf_s(title,
+		"TAA[3]:%s Reproj[4]:%s Clamp[5]:%s(%s[9]) MV[6]:%s Obj[7]:%s Cam[8]:%d | fps %.0f | Legacy[H]:%s Wire[Z]:%s",
+		mTaaEnabled ? "ON" : "OFF",
+		mTaaReprojection ? "ON" : "OFF",
+		mTaaClamping ? "ON" : "OFF",
+		mTaaClampMode == 0 ? "VarClip" : "MinMax",
+		mVisualizeMotionVectors ? "ON" : "OFF",
+		mMovingObjectActive ? "RUN" : "PAUSE",
+		mActiveCameraPreset,
+		1.0f / (std::max)(gt.DeltaTime(), 1e-5f),
+		mShowLegacyScene ? "ON" : "OFF",
+		mRenderingSystem.IsWireframe() ? "ON" : "OFF");
 
 	SetWindowTextA(mhMainWnd, title);
 
@@ -799,6 +877,29 @@ void CrateApp::Draw(const GameTimer& gt)
 				mTerrain.DrawNodes(cl, mTerrainShadowNodes, mTerrainSkirts);
 			}
 
+			if (mMovingBoxRitem)
+			{
+				auto vbv = mMovingBoxRitem->Geo->VertexBufferView();
+				auto ibv = mMovingBoxRitem->Geo->IndexBufferView();
+				cl->IASetVertexBuffers(0, 1, &vbv);
+				cl->IASetIndexBuffer(&ibv);
+
+				D3D12_GPU_VIRTUAL_ADDRESS objAddr =
+					objectCBResource->GetGPUVirtualAddress()
+					+ (UINT64)mMovingBoxRitem->ObjCBIndex * objCBSize;
+				cl->SetGraphicsRootConstantBufferView(ShadowPass::kRootObjCB, objAddr);
+
+				CD3DX12_GPU_DESCRIPTOR_HANDLE diffuseTex(
+					mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart());
+				diffuseTex.Offset(mMovingBoxRitem->Mat->DiffuseSrvHeapIndex, mCbvSrvDescriptorSize);
+				cl->SetGraphicsRootDescriptorTable(ShadowPass::kRootDiffuseTex, diffuseTex);
+
+				cl->DrawIndexedInstanced(
+					mMovingBoxRitem->IndexCount, 1,
+					mMovingBoxRitem->StartIndexLocation,
+					mMovingBoxRitem->BaseVertexLocation, 0);
+			}
+
 			if (!mShowLegacyScene)
 				return;
 
@@ -865,25 +966,20 @@ void CrateApp::Draw(const GameTimer& gt)
 	else
 		DrawTerrain(mCommandList.Get());
 
-	mRenderingSystem.EndGeometryPass(mCommandList.Get());
+	if (mMovingBoxRitem)
+	{
+		mCommandList->SetPipelineState(mRenderingSystem.GetGeometryLOD1PSO());
+		std::vector<RenderItem*> movingList = { mMovingBoxRitem };
+		DrawRenderItemsLOD1(mCommandList.Get(), movingList);
+	}
 
-	auto bbBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
-		CurrentBackBuffer(),
-		D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-	mCommandList->ResourceBarrier(1, &bbBarrier);
+	mRenderingSystem.EndGeometryPass(mCommandList.Get());
 
 	auto depthToSRV = CD3DX12_RESOURCE_BARRIER::Transition(
 		mDepthStencilBuffer.Get(),
 		D3D12_RESOURCE_STATE_DEPTH_WRITE,
 		D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 	mCommandList->ResourceBarrier(1, &depthToSRV);
-
-	mRenderingSystem.BeginLightingPass(
-		mCommandList.Get(),
-		CurrentBackBufferView(),
-		DepthStencilView(),
-		mScreenViewport,
-		mScissorRect);
 
 	CD3DX12_GPU_DESCRIPTOR_HANDLE depthSRV(
 		mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(),
@@ -919,6 +1015,13 @@ void CrateApp::Draw(const GameTimer& gt)
 		mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(),
 		kSpotLightBufSrvSlot, mCbvSrvDescriptorSize);
 
+	mTAAPass.BeginSceneColorPass(mCommandList.Get());
+	mRenderingSystem.BeginLightingPass(
+		mCommandList.Get(),
+		mTAAPass.GetSceneColorRTV(),
+		mScreenViewport,
+		mScissorRect);
+
 	mRenderingSystem.DrawLightingPass(
 		mCommandList.Get(),
 		mSrvDescriptorHeap.Get(),
@@ -929,17 +1032,49 @@ void CrateApp::Draw(const GameTimer& gt)
 		prefilterSRV,
 		brdfLutSRV,
 		spotLightBufSRV);
+	mTAAPass.EndSceneColorPass(mCommandList.Get());
+
+	D3D12_GPU_DESCRIPTOR_HANDLE finalColorSRV = mTAAPass.GetSceneColorSRV();
+	if (mTaaEnabled)
+	{
+		finalColorSRV = mTAAPass.ExecuteTAA(
+			mCommandList.Get(),
+			mSrvDescriptorHeap.Get(),
+			mScreenViewport,
+			mScissorRect,
+			passCB->GetGPUVirtualAddress(),
+			mRenderingSystem.GetGBuffer().GetVelocitySRVGPUHandle(),
+			depthSRV);
+		mTaaResetHistory = false;
+		++mTaaFrameIndex;
+	}
+
+	auto bbToRT = CD3DX12_RESOURCE_BARRIER::Transition(
+		CurrentBackBuffer(),
+		D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	mCommandList->ResourceBarrier(1, &bbToRT);
+
+	mTAAPass.ExecutePostProcess(
+		mCommandList.Get(),
+		mSrvDescriptorHeap.Get(),
+		CurrentBackBufferView(),
+		mScreenViewport,
+		mScissorRect,
+		finalColorSRV,
+		depthSRV,
+		mRenderingSystem.GetGBuffer().GetVelocitySRVGPUHandle(),
+		passCB->GetGPUVirtualAddress());
+
+	auto bbToPresent = CD3DX12_RESOURCE_BARRIER::Transition(
+		CurrentBackBuffer(),
+		D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+	mCommandList->ResourceBarrier(1, &bbToPresent);
 
 	auto depthToWrite = CD3DX12_RESOURCE_BARRIER::Transition(
 		mDepthStencilBuffer.Get(),
 		D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
 		D3D12_RESOURCE_STATE_DEPTH_WRITE);
 	mCommandList->ResourceBarrier(1, &depthToWrite);
-
-	bbBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
-		CurrentBackBuffer(),
-		D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-	mCommandList->ResourceBarrier(1, &bbBarrier);
 
 	ThrowIfFailed(mCommandList->Close());
 
@@ -958,7 +1093,35 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	mEyePos = mCameraPos;
 
 	XMMATRIX view = XMLoadFloat4x4(&mView);
-	XMMATRIX proj = XMLoadFloat4x4(&mProj);
+	XMMATRIX unjitteredProj = XMLoadFloat4x4(&mProj);
+	XMMATRIX unjitteredViewProj = XMMatrixMultiply(view, unjitteredProj);
+
+	float jitterUvX = 0.0f;
+	float jitterUvY = 0.0f;
+	float jitterNdcX = 0.0f;
+	float jitterNdcY = 0.0f;
+
+	if (mTaaEnabled)
+	{
+		uint32_t haltonIdx = (mTaaFrameIndex % 16u) + 1u;
+		float haltonX = Halton(haltonIdx, 2u) - 0.5f;
+		float haltonY = Halton(haltonIdx, 3u) - 0.5f;
+
+		float w = static_cast<float>((std::max)(1, mClientWidth));
+		float h = static_cast<float>((std::max)(1, mClientHeight));
+
+		jitterUvX = haltonX / w;
+		jitterUvY = haltonY / h;
+
+		jitterNdcX = 2.0f * jitterUvX;
+		jitterNdcY = -2.0f * jitterUvY;
+	}
+
+	XMFLOAT4X4 jitteredProjF = mProj;
+	jitteredProjF(2, 0) += jitterNdcX;
+	jitteredProjF(2, 1) += jitterNdcY;
+
+	XMMATRIX proj = XMLoadFloat4x4(&jitteredProjF);
 	XMMATRIX viewProj = XMMatrixMultiply(view, proj);
 
 	auto viewDet = XMMatrixDeterminant(view);
@@ -968,6 +1131,17 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	XMMATRIX invProj = XMMatrixInverse(&projDet, proj);
 	XMMATRIX invVP = XMMatrixInverse(&vpDet, viewProj);
 
+	if (!mPrevCameraValid || mTaaResetHistory)
+	{
+		XMStoreFloat4x4(&mPrevUnjitteredViewProj, unjitteredViewProj);
+		mPrevEyePos = mEyePos;
+		mPrevTotalTime = gt.TotalTime();
+		mPrevJitterUV = XMFLOAT2(jitterUvX, jitterUvY);
+		mPrevCameraValid = true;
+	}
+
+	XMMATRIX prevUnjitteredVP = XMLoadFloat4x4(&mPrevUnjitteredViewProj);
+
 	XMStoreFloat4x4(&mMainPassCB.View, XMMatrixTranspose(view));
 	XMStoreFloat4x4(&mMainPassCB.InvView, XMMatrixTranspose(invView));
 	XMStoreFloat4x4(&mMainPassCB.Proj, XMMatrixTranspose(proj));
@@ -976,7 +1150,7 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	XMStoreFloat4x4(&mMainPassCB.InvViewProj, XMMatrixTranspose(invVP));
 	mMainPassCB.EyePosW = mEyePos;
 	mMainPassCB.RenderTargetSize = XMFLOAT2((float)mClientWidth, (float)mClientHeight);
-	mMainPassCB.InvRenderTargetSize = XMFLOAT2(1.0f / mClientWidth, 1.0f / mClientHeight);
+	mMainPassCB.InvRenderTargetSize = XMFLOAT2(1.0f / (std::max)(1, mClientWidth), 1.0f / (std::max)(1, mClientHeight));
 	mMainPassCB.NearZ = 1.0f;
 	mMainPassCB.FarZ = 5000.0f;
 	mMainPassCB.TotalTime = gt.TotalTime();
@@ -1043,7 +1217,7 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 
 	mShadowPass.UpdateCascades(
 		mMainPassCB,
-		proj,
+		unjitteredProj,
 		invView,
 		mMainPassCB.Lights[0].Direction);
 
@@ -1058,7 +1232,28 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	mMainPassCB.EdgeDetection = mEdgeDetection ? 1 : 0;
 	mMainPassCB.VCRFilter = mVCRFilter ? 1 : 0;
 	mMainPassCB.UseBeckmann = mUseBeckmann ? 1 : 0;
+
+	XMStoreFloat4x4(&mMainPassCB.UnjitteredViewProj, XMMatrixTranspose(unjitteredViewProj));
+	XMStoreFloat4x4(&mMainPassCB.PrevUnjitteredViewProj, XMMatrixTranspose(prevUnjitteredVP));
+	mMainPassCB.PrevEyePosW = mPrevEyePos;
+	mMainPassCB.PrevTotalTime = mPrevTotalTime;
+	mMainPassCB.JitterUV = XMFLOAT2(jitterUvX, jitterUvY);
+	mMainPassCB.PrevJitterUV = mPrevJitterUV;
+
+	mMainPassCB.TAABlendFactor = 0.08f;
+	mMainPassCB.TAAFirstFrame = mTaaResetHistory ? 1 : 0;
+	mMainPassCB.TAAEnableReprojection = mTaaReprojection ? 1 : 0;
+	mMainPassCB.TAAEnableClamping = mTaaClamping ? 1 : 0;
+	mMainPassCB.TAAEnabled = mTaaEnabled ? 1 : 0;
+	mMainPassCB.VisualizeMotionVectors = mVisualizeMotionVectors ? 1 : 0;
+	mMainPassCB.TAAClampMode = mTaaClampMode;
+
 	mCurrFrameResource->PassCB->CopyData(0, mMainPassCB);
+
+	XMStoreFloat4x4(&mPrevUnjitteredViewProj, unjitteredViewProj);
+	mPrevEyePos = mEyePos;
+	mPrevTotalTime = gt.TotalTime();
+	mPrevJitterUV = XMFLOAT2(jitterUvX, jitterUvY);
 }
 
 void CrateApp::BuildDepthSRV()
@@ -1124,7 +1319,7 @@ void CrateApp::BuildRootSignature()
 void CrateApp::BuildDescriptorHeaps()
 {
 	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-	heapDesc.NumDescriptors = 210;
+	heapDesc.NumDescriptors = 256;
 	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 	heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 	ThrowIfFailed(md3dDevice->CreateDescriptorHeap(
@@ -1441,6 +1636,7 @@ void CrateApp::BuildRenderItems()
 
 		XMMATRIX world = XMMatrixTranslation(0.0f, 3.0f, 0.0f);
 		XMStoreFloat4x4(&item->World, world);
+		item->PrevWorld = item->World;
 
 		BoundingBox localBounds(XMFLOAT3(0, 0, 0), XMFLOAT3(2.5f, 0.02f, 2.5f));
 		localBounds.Transform(item->WorldBounds, world);
@@ -1483,6 +1679,7 @@ void CrateApp::BuildRenderItems()
 			item->StartIndexLocation = boxSub.StartIndexLocation;
 			item->BaseVertexLocation = boxSub.BaseVertexLocation;
 			XMStoreFloat4x4(&item->World, world);
+			item->PrevWorld = item->World;
 			localBoxBounds.Transform(item->WorldBounds, world);
 			item->WorldCenter = item->WorldBounds.Center;
 			item->WorldExtents = item->WorldBounds.Extents;
@@ -1504,6 +1701,7 @@ void CrateApp::BuildRenderItems()
 		XMMATRIX world = XMMatrixScaling(5.0f, 5.0f, 5.0f)
 			* XMMatrixTranslation(0.0f, 1.5f, 10.0f);
 		XMStoreFloat4x4(&item->World, world);
+		item->PrevWorld = item->World;
 
 		BoundingBox localBounds(XMFLOAT3(0, 0, 0), XMFLOAT3(0.5f, 0.5f, 0.5f));
 		localBounds.Transform(item->WorldBounds, world);
@@ -1526,6 +1724,7 @@ void CrateApp::BuildRenderItems()
 
 		XMMATRIX world = XMMatrixTranslation(10.0f, 3.0f, 0.0f);
 		XMStoreFloat4x4(&item->World, world);
+		item->PrevWorld = item->World;
 
 		BoundingBox localBounds(XMFLOAT3(0.0f, 0.0f, 0.0f),
 			XMFLOAT3(5.0f, 0.05f, 5.0f));
@@ -1829,6 +2028,7 @@ void CrateApp::LoadOBJModel(const std::string& filename, const std::string& mode
 			item->LOD1StartIndexLocation = item->StartIndexLocation;
 		}
 		XMStoreFloat4x4(&item->World, world);
+		item->PrevWorld = item->World;
 
 		item->WorldBounds = ComputeWorldBounds(
 			vertices, mesh.Indices,
@@ -1936,12 +2136,12 @@ void CrateApp::OnKeyboardInput(const GameTimer& gt)
 		if ((int)mFiredSpots.size() < kMaxFiredSpots - 1)
 		{
 			static const XMFLOAT3 kSpotColors[] = {
-				{8.0f, 2.0f, 0.5f},
-				{0.5f, 8.0f, 1.0f},
-				{2.0f, 0.5f, 9.0f},
-				{8.0f, 8.0f, 0.5f},
-				{0.5f, 8.0f, 8.0f},
-				{8.0f, 1.0f, 8.0f},
+				{ 8.0f, 2.0f, 0.5f },
+				{ 0.5f, 8.0f, 1.0f },
+				{ 2.0f, 0.5f, 9.0f },
+				{ 8.0f, 8.0f, 0.5f },
+				{ 0.5f, 8.0f, 8.0f },
+				{ 8.0f, 1.0f, 8.0f },
 			};
 			XMFLOAT3 col = kSpotColors[mNextSpotColorIdx % _countof(kSpotColors)];
 			++mNextSpotColorIdx;
@@ -1991,6 +2191,48 @@ void CrateApp::OnKeyboardInput(const GameTimer& gt)
 		}
 	}
 
+	auto pressedEdge = [](int vk, bool& wasDown)
+		{
+			bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+			bool edge = down && !wasDown;
+			wasDown = down;
+			return edge;
+		};
+
+	if (pressedEdge('3', mWas3Down))
+	{
+		mTaaEnabled = !mTaaEnabled;
+		if (mTaaEnabled)
+			mTaaResetHistory = true;
+	}
+	if (pressedEdge('4', mWas4Down))
+		mTaaReprojection = !mTaaReprojection;
+	if (pressedEdge('5', mWas5Down))
+		mTaaClamping = !mTaaClamping;
+	if (pressedEdge('6', mWas6Down))
+		mVisualizeMotionVectors = !mVisualizeMotionVectors;
+	if (pressedEdge('7', mWas7Down))
+		mMovingObjectActive = !mMovingObjectActive;
+	if (pressedEdge('8', mWas8Down))
+	{
+		mActiveCameraPreset = (mActiveCameraPreset + 1) % (int)mCameraPresets.size();
+		ApplyCameraPreset(mActiveCameraPreset);
+	}
+	if (pressedEdge('9', mWas9Down))
+		mTaaClampMode = 1 - mTaaClampMode;
+	if (pressedEdge('0', mWas0Down))
+	{
+		XMVECTOR fwdV = XMLoadFloat3(&forward);
+		XMVECTOR upV = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+		XMVECTOR rV = XMVector3Normalize(XMVector3Cross(upV, fwdV));
+		XMStoreFloat3(&mMovingObjectRight, rV);
+		mMovingObjectAnchor = XMFLOAT3(
+			mCameraPos.x + forward.x * 24.0f,
+			mCameraPos.y + forward.y * 24.0f - 1.5f,
+			mCameraPos.z + forward.z * 24.0f);
+		mAnchorMovedThisFrame = true;
+	}
+
 	HandleTerrainInput(gt);
 }
 
@@ -2019,6 +2261,7 @@ void CrateApp::UpdateObjectCBs(const GameTimer& gt)
 		{
 			ObjectConstants oc;
 			XMStoreFloat4x4(&oc.World, XMMatrixTranspose(XMLoadFloat4x4(&e->World)));
+			XMStoreFloat4x4(&oc.PrevWorld, XMMatrixTranspose(XMLoadFloat4x4(&e->PrevWorld)));
 			XMStoreFloat4x4(&oc.TexTransform, XMMatrixTranspose(XMLoadFloat4x4(&e->TexTransform)));
 			if (e.get() == mVoxelTerrainRitem)
 				oc.IsChessboard = (mVoxelTriplanarDebug ? 1 : 0) | (mVoxelFlatNormals ? 2 : 0);
@@ -2575,6 +2818,7 @@ void CrateApp::BuildTerrain()
 	item->Geo = nullptr;
 	item->PrimitiveType = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 	item->World = MathHelper::Identity4x4();
+	item->PrevWorld = item->World;
 	const TerrainNode& root = mTerrain.Tree().Nodes()[0];
 	item->WorldBounds = root.Bounds;
 	item->WorldCenter = root.Bounds.Center;
@@ -2622,6 +2866,7 @@ void CrateApp::BuildVoxelTerrain()
 	item->Geo = nullptr;
 	item->PrimitiveType = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 	item->World = MathHelper::Identity4x4();
+	item->PrevWorld = item->World;
 	item->WorldBounds = BoundingBox(XMFLOAT3(0, 0, 0), XMFLOAT3(1000.0f, 500.0f, 1000.0f));
 	item->WorldCenter = item->WorldBounds.Center;
 	item->WorldExtents = item->WorldBounds.Extents;
@@ -2630,6 +2875,90 @@ void CrateApp::BuildVoxelTerrain()
 
 	mCameraPos = mVoxelTerrain.FindSpawnPoint(mCameraYaw, mCameraPitch);
 	mMoveSpeed = 40.0f;
+
+	XMFLOAT3 fwd(
+		std::cos(mCameraYaw) * std::cos(mCameraPitch),
+		std::sin(mCameraPitch),
+		std::sin(mCameraYaw) * std::cos(mCameraPitch));
+	XMVECTOR fwdV = XMLoadFloat3(&fwd);
+	XMVECTOR upV = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+	XMVECTOR rightV = XMVector3Normalize(XMVector3Cross(upV, fwdV));
+	XMStoreFloat3(&mMovingObjectRight, rightV);
+
+	mMovingObjectAnchor = XMFLOAT3(
+		mCameraPos.x + fwd.x * 24.0f,
+		mCameraPos.y + fwd.y * 24.0f - 1.5f,
+		mCameraPos.z + fwd.z * 24.0f);
+	while (mVoxelTerrain.SampleDensityWithEdits(
+		mMovingObjectAnchor.x, mMovingObjectAnchor.y - 4.0f, mMovingObjectAnchor.z) < 2.0f)
+	{
+		mMovingObjectAnchor.y += 4.0f;
+	}
+
+	{
+		auto* boxGeo = mGeometries["boxGeo"].get();
+		const SubmeshGeometry& boxSub = boxGeo->DrawArgs.at("box");
+
+		auto boxItem = std::make_unique<RenderItem>();
+		boxItem->ObjCBIndex = (UINT)mAllRitems.size();
+		boxItem->NumFramesDirty = gNumFrameResources;
+		boxItem->Mat = mMaterials["woodCrate"].get();
+		boxItem->Geo = boxGeo;
+		boxItem->PrimitiveType = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+		boxItem->IndexCount = boxSub.IndexCount;
+		boxItem->StartIndexLocation = boxSub.StartIndexLocation;
+		boxItem->BaseVertexLocation = boxSub.BaseVertexLocation;
+		boxItem->LOD1IndexCount = boxSub.IndexCount;
+		boxItem->LOD1StartIndexLocation = boxSub.StartIndexLocation;
+
+		XMMATRIX w = XMMatrixScaling(4.5f, 4.5f, 4.5f)
+			* XMMatrixTranslation(mMovingObjectAnchor.x, mMovingObjectAnchor.y, mMovingObjectAnchor.z);
+		XMStoreFloat4x4(&boxItem->World, w);
+		boxItem->PrevWorld = boxItem->World;
+		BoundingBox(XMFLOAT3(0, 0, 0), XMFLOAT3(0.5f, 0.5f, 0.5f)).Transform(boxItem->WorldBounds, w);
+		boxItem->WorldCenter = boxItem->WorldBounds.Center;
+		boxItem->WorldExtents = boxItem->WorldBounds.Extents;
+
+		mMovingBoxRitem = boxItem.get();
+		mAllRitems.push_back(std::move(boxItem));
+	}
+
+	mCameraPresets[0] = { mCameraPos, mCameraYaw, mCameraPitch };
+
+	XMFLOAT3 p1Pos(
+		mMovingObjectAnchor.x + mMovingObjectRight.x * 26.0f + fwd.x * 8.0f,
+		mMovingObjectAnchor.y + 8.0f,
+		mMovingObjectAnchor.z + mMovingObjectRight.z * 26.0f + fwd.z * 8.0f);
+	float dx1 = mMovingObjectAnchor.x - p1Pos.x;
+	float dy1 = mMovingObjectAnchor.y - p1Pos.y;
+	float dz1 = mMovingObjectAnchor.z - p1Pos.z;
+	mCameraPresets[1] = {
+		p1Pos,
+		std::atan2(dz1, dx1),
+		MathHelper::Clamp(std::atan2(dy1, std::sqrt(dx1 * dx1 + dz1 * dz1)), -0.6f, 0.4f)
+	};
+
+	XMFLOAT3 p2Pos(
+		mCameraPos.x - mMovingObjectRight.x * 45.0f,
+		mCameraPos.y + 42.0f,
+		mCameraPos.z - mMovingObjectRight.z * 45.0f);
+	float dx2 = mMovingObjectAnchor.x - p2Pos.x;
+	float dy2 = mMovingObjectAnchor.y - p2Pos.y;
+	float dz2 = mMovingObjectAnchor.z - p2Pos.z;
+	mCameraPresets[2] = {
+		p2Pos,
+		std::atan2(dz2, dx2),
+		MathHelper::Clamp(std::atan2(dy2, std::sqrt(dx2 * dx2 + dz2 * dz2)), -0.8f, 0.3f)
+	};
+}
+
+void CrateApp::ApplyCameraPreset(int presetIdx)
+{
+	const CameraPreset& p = mCameraPresets[presetIdx % (int)mCameraPresets.size()];
+	mCameraPos = p.Pos;
+	mCameraYaw = p.Yaw;
+	mCameraPitch = p.Pitch;
+	mTaaResetHistory = true;
 }
 
 void CrateApp::SelectTerrainNodes(const BoundingFrustum& cameraFrustum)

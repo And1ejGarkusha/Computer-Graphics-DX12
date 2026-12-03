@@ -9,6 +9,7 @@ static const int NUM_CASCADES = 4;
 struct ObjectConstants
 {
     DirectX::XMFLOAT4X4 World = MathHelper::Identity4x4();
+    DirectX::XMFLOAT4X4 PrevWorld = MathHelper::Identity4x4();
     DirectX::XMFLOAT4X4 TexTransform = MathHelper::Identity4x4();
     int IsChessboard = 0;
     float BillboardHalfW = 1.0f;
@@ -50,11 +51,28 @@ struct PassConstants
 
     int                 EdgeDetection = 0;
     int                 VCRFilter = 0;
-    int NumActiveSpotLights;
-    int PostFXPad;
+    int                 NumActiveSpotLights = 0;
+    int                 PostFXPad = 0;
 
     int                 UseBeckmann = 0;
     int                 UseBeckmannPad[3] = {};
+
+    DirectX::XMFLOAT4X4 UnjitteredViewProj = MathHelper::Identity4x4();
+    DirectX::XMFLOAT4X4 PrevUnjitteredViewProj = MathHelper::Identity4x4();
+    DirectX::XMFLOAT3   PrevEyePosW = { 0.0f, 0.0f, 0.0f };
+    float               PrevTotalTime = 0.0f;
+    DirectX::XMFLOAT2   JitterUV = { 0.0f, 0.0f };
+    DirectX::XMFLOAT2   PrevJitterUV = { 0.0f, 0.0f };
+
+    float               TAABlendFactor = 0.08f;
+    int                 TAAFirstFrame = 1;
+    int                 TAAEnableReprojection = 1;
+    int                 TAAEnableClamping = 1;
+
+    int                 TAAEnabled = 1;
+    int                 VisualizeMotionVectors = 0;
+    int                 TAAClampMode = 0;
+    int                 TAAPad = 0;
 };
 
 struct Vertex

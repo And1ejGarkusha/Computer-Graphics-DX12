@@ -4,6 +4,7 @@ SamplerState gsamLinearWrap : register(s0);
 cbuffer cbPerObject : register(b0)
 {
     float4x4 gWorld;
+    float4x4 gPrevWorld;
     float4x4 gTexTransform;
     int gIsChessboard;
     float3 gPad;
@@ -37,7 +38,7 @@ VertexOut VS(VertexIn vin)
 
     float4 posW = mul(float4(vin.PosL, 1.0f), gWorld);
     vout.PosH = mul(posW, gLightViewProj);
-    
+
     float4 texC = mul(float4(vin.TexC, 0.0f, 1.0f), gTexTransform);
     vout.TexC = texC.xy;
 

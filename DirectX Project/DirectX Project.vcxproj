@@ -178,6 +178,7 @@
     <ClInclude Include="RenderingSystem.h" />
     <ClInclude Include="ShadowMap.h" />
     <ClInclude Include="ShadowPass.h" />
+    <ClInclude Include="TAAPass.h" />
     <ClInclude Include="Terrain.h" />
     <ClInclude Include="TerrainQuadtree.h" />
     <ClInclude Include="UploadBuffer.h" />

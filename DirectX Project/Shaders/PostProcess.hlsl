@@ -55,6 +55,9 @@ cbuffer cbPass : register(b0)
     int gVisualizeMotionVectors;
     int gTAAClampMode;
     int gTAAPad;
+
+    float2 gDisplayTargetSize;
+    float2 gInvDisplayTargetSize;
 };
 
 struct VertexOut
@@ -104,7 +107,7 @@ float Hash21(float2 p)
 float FilmGrain(float2 uv, float time)
 {
     float frame = floor(time * 24.0f);
-    return Hash21(uv * gRenderTargetSize + frame) * 2.0f - 1.0f;
+    return Hash21(uv * gDisplayTargetSize + frame) * 2.0f - 1.0f;
 }
 
 float VCRDistortX(float2 uv, float time)
@@ -122,12 +125,12 @@ float VCRDistortX(float2 uv, float time)
 
 float4 PS(VertexOut pin) : SV_Target
 {
-    int2 texSize = int2(gRenderTargetSize);
-    int2 pixelCoord = clamp(int2(pin.PosH.xy), int2(0, 0), texSize - int2(1, 1));
+    int2 dispSize = max(int2(1, 1), int2(gDisplayTargetSize));
+    int2 pixelCoord = clamp(int2(pin.PosH.xy), int2(0, 0), dispSize - int2(1, 1));
 
     if (gVisualizeMotionVectors != 0)
     {
-        float2 velPx = gVelocityMap.Load(int3(pixelCoord, 0)).xy * gRenderTargetSize;
+        float2 velPx = gVelocityMap.SampleLevel(gsamPointClamp, pin.TexC, 0).xy * gRenderTargetSize;
         float3 mvColor = float3(
             abs(velPx.x),
             abs(velPx.y),
@@ -169,7 +172,7 @@ float4 PS(VertexOut pin) : SV_Target
             [unroll]
             for (int ex = -radius; ex <= radius; ++ex)
             {
-                float2 off = float2(ex, ey) * gInvRenderTargetSize;
+                float2 off = float2(ex, ey) * gInvDisplayTargetSize;
                 edge = max(edge, ComputeSobelEdge(uv + off));
             }
         }

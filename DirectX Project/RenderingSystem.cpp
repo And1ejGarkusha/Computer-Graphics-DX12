@@ -61,7 +61,7 @@ void RenderingSystem::BeginGeometryPass(
     cmdList->RSSetScissorRects(1, &scissor);
     cmdList->OMSetRenderTargets(GBuffer::NumRTs, rtvs, false, &dsv);
     cmdList->ClearDepthStencilView(dsv,
-        D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+        D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
     cmdList->SetPipelineState(
         mWireframeMode ? mGeometryWireframePSO.Get() : mGeometryPSO.Get());

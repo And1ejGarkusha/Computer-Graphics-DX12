@@ -73,6 +73,9 @@ struct PassConstants
     int                 VisualizeMotionVectors = 0;
     int                 TAAClampMode = 0;
     int                 TAAPad = 0;
+
+    DirectX::XMFLOAT2   DisplayTargetSize = { 0.0f, 0.0f };
+    DirectX::XMFLOAT2   InvDisplayTargetSize = { 0.0f, 0.0f };
 };
 
 struct Vertex

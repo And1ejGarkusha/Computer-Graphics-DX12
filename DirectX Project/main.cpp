@@ -12,6 +12,7 @@
 #include "Terrain.h"
 #include "VoxelTerrain.h"
 #include "TAAPass.h"
+#include "FSR3Pass.h"
 #include <fstream>
 #include <random>
 #include <cstring>
@@ -65,6 +66,18 @@ static const UINT kDefaultDiffuseSlot = kObjTexBaseSlot + 100;
 static const UINT kFenceDiffuseSlot = kObjTexBaseSlot + 101;
 
 static const int kNumScatteredObjects = 2000;
+
+enum class UpscaleMode : int
+{
+	Off = 0,
+	TAA = 1,
+	FSR3_NativeAA = 2,
+	FSR3_Quality = 3,
+	FSR3_Balanced = 4,
+	FSR3_Performance = 5,
+	FSR3_UltraPerformance = 6,
+	Count = 7
+};
 
 struct RenderItem
 {
@@ -164,7 +177,6 @@ private:
 		uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
 	void CreateChessboardTexture();
-	void BuildDepthSRV();
 
 	void BuildTerrain();
 	void SelectTerrainNodes(const BoundingFrustum& cameraFrustum);
@@ -175,6 +187,29 @@ private:
 	void DrawVoxelTerrain(ID3D12GraphicsCommandList* cmdList);
 
 	void ApplyCameraPreset(int presetIdx);
+	void ComputeRenderResolution(UINT& outW, UINT& outH) const;
+	void ApplyRenderResolution(bool flushGpu);
+	void UpdateRenderViewport();
+
+	static bool IsFsrMode(UpscaleMode mode)
+	{
+		return mode >= UpscaleMode::FSR3_NativeAA && mode <= UpscaleMode::FSR3_UltraPerformance;
+	}
+
+	static const char* UpscaleModeName(UpscaleMode mode)
+	{
+		switch (mode)
+		{
+		case UpscaleMode::Off:                   return "OFF";
+		case UpscaleMode::TAA:                   return "TAA";
+		case UpscaleMode::FSR3_NativeAA:         return "FSR3 NativeAA";
+		case UpscaleMode::FSR3_Quality:          return "FSR3 Quality";
+		case UpscaleMode::FSR3_Balanced:         return "FSR3 Balanced";
+		case UpscaleMode::FSR3_Performance:      return "FSR3 Perf";
+		case UpscaleMode::FSR3_UltraPerformance: return "FSR3 UltraPerf";
+		default:                                 return "Unknown";
+		}
+	}
 
 	static float Halton(uint32_t index, uint32_t base)
 	{
@@ -210,6 +245,7 @@ private:
 
 	RenderingSystem mRenderingSystem;
 	TAAPass         mTAAPass;
+	FSR3Pass        mFSR3Pass;
 
 	ShadowMap  mShadowMap;
 	ShadowPass mShadowPass;
@@ -283,6 +319,7 @@ private:
 	static const UINT kSceneColorSrvSlot = 163;
 	static const UINT kTaaHistory0SrvSlot = 164;
 	static const UINT kTaaHistory1SrvSlot = 165;
+	static const UINT kUpscaledColorSrvSlot = 166;
 
 	Terrain     mTerrain;
 	RenderItem* mTerrainRitem = nullptr;
@@ -310,8 +347,18 @@ private:
 	bool  mWasTDown = false, mWasVDown = false, mWasPDown = false;
 	float mBrushCooldown = 0.0f;
 
-	// TAA state
-	bool     mTaaEnabled = true;
+	// TAA & FSR 3.1 state
+	UpscaleMode mUpscaleMode = UpscaleMode::TAA;
+	UpscaleMode mLastActiveMode = UpscaleMode::TAA;
+	bool        mFsrSharpening = true;
+	bool        mFsrDebugView = false;
+
+	UINT           mRenderWidth = 800;
+	UINT           mRenderHeight = 600;
+	D3D12_VIEWPORT mRenderViewport = {};
+	D3D12_RECT     mRenderScissor = {};
+	XMFLOAT2       mCurrentJitterPx = { 0.0f, 0.0f };
+
 	bool     mTaaReprojection = true;
 	bool     mTaaClamping = true;
 	int      mTaaClampMode = 0;
@@ -343,6 +390,7 @@ private:
 
 	bool mWas3Down = false, mWas4Down = false, mWas5Down = false, mWas6Down = false;
 	bool mWas7Down = false, mWas8Down = false, mWas9Down = false, mWas0Down = false;
+	bool mWasF3Down = false, mWasF4Down = false, mWasF5Down = false;
 };
 
 static float  s_GammaResult = 2.2f;
@@ -542,6 +590,7 @@ CrateApp::~CrateApp()
 {
 	if (md3dDevice != nullptr)
 		FlushCommandQueue();
+	mFSR3Pass.Shutdown();
 	mVoxelTerrain.Shutdown();
 }
 
@@ -581,11 +630,19 @@ bool CrateApp::Initialize()
 	BuildPSOs();
 	BuildOctree();
 
+	mFSR3Pass.Initialize(
+		md3dDevice.Get(),
+		static_cast<UINT>(mClientWidth),
+		static_cast<UINT>(mClientHeight));
+
+	ComputeRenderResolution(mRenderWidth, mRenderHeight);
+	UpdateRenderViewport();
+
 	mRenderingSystem.Initialize(
 		md3dDevice.Get(),
 		mBackBufferFormat,
-		mDepthStencilFormat,
-		mClientWidth, mClientHeight,
+		TAAPass::DepthDSVFormat,
+		mRenderWidth, mRenderHeight,
 		md3dDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
 		mCbvSrvDescriptorSize,
 		mSrvDescriptorHeap.Get(),
@@ -595,17 +652,18 @@ bool CrateApp::Initialize()
 	mTAAPass.Initialize(
 		md3dDevice.Get(),
 		mBackBufferFormat,
-		mClientWidth, mClientHeight,
+		mRenderWidth, mRenderHeight,
+		static_cast<UINT>(mClientWidth), static_cast<UINT>(mClientHeight),
 		mSrvDescriptorHeap.Get(),
+		kDepthSrvSlot,
 		kSceneColorSrvSlot,
 		kTaaHistory0SrvSlot,
 		kTaaHistory1SrvSlot,
+		kUpscaledColorSrvSlot,
 		mCbvSrvDescriptorSize);
 
 	mTaaResetHistory = true;
 	mPrevCameraValid = false;
-
-	BuildDepthSRV();
 
 	mShadowMap.Create(
 		md3dDevice.Get(),
@@ -628,6 +686,81 @@ bool CrateApp::Initialize()
 	return true;
 }
 
+void CrateApp::ComputeRenderResolution(UINT& outW, UINT& outH) const
+{
+	const UINT dispW = static_cast<UINT>((std::max)(1, mClientWidth));
+	const UINT dispH = static_cast<UINT>((std::max)(1, mClientHeight));
+
+	switch (mUpscaleMode)
+	{
+	case UpscaleMode::FSR3_NativeAA:
+		mFSR3Pass.QueryRenderResolution(dispW, dispH, FsrQualityMode::NativeAA, outW, outH);
+		break;
+	case UpscaleMode::FSR3_Quality:
+		mFSR3Pass.QueryRenderResolution(dispW, dispH, FsrQualityMode::Quality, outW, outH);
+		break;
+	case UpscaleMode::FSR3_Balanced:
+		mFSR3Pass.QueryRenderResolution(dispW, dispH, FsrQualityMode::Balanced, outW, outH);
+		break;
+	case UpscaleMode::FSR3_Performance:
+		mFSR3Pass.QueryRenderResolution(dispW, dispH, FsrQualityMode::Performance, outW, outH);
+		break;
+	case UpscaleMode::FSR3_UltraPerformance:
+		mFSR3Pass.QueryRenderResolution(dispW, dispH, FsrQualityMode::UltraPerformance, outW, outH);
+		break;
+	case UpscaleMode::Off:
+	case UpscaleMode::TAA:
+	default:
+		outW = dispW;
+		outH = dispH;
+		break;
+	}
+}
+
+void CrateApp::UpdateRenderViewport()
+{
+	mRenderViewport.TopLeftX = 0.0f;
+	mRenderViewport.TopLeftY = 0.0f;
+	mRenderViewport.Width = static_cast<float>(mRenderWidth);
+	mRenderViewport.Height = static_cast<float>(mRenderHeight);
+	mRenderViewport.MinDepth = 0.0f;
+	mRenderViewport.MaxDepth = 1.0f;
+	mRenderScissor = { 0, 0, static_cast<LONG>(mRenderWidth), static_cast<LONG>(mRenderHeight) };
+}
+
+void CrateApp::ApplyRenderResolution(bool flushGpu)
+{
+	if (!mSrvDescriptorHeap)
+		return;
+
+	UINT newW = 1, newH = 1;
+	ComputeRenderResolution(newW, newH);
+
+	if (newW != mRenderWidth || newH != mRenderHeight)
+	{
+		if (flushGpu)
+			FlushCommandQueue();
+
+		mRenderWidth = newW;
+		mRenderHeight = newH;
+		UpdateRenderViewport();
+
+		mRenderingSystem.OnResize(
+			md3dDevice.Get(),
+			mRenderWidth, mRenderHeight,
+			mSrvDescriptorHeap.Get(),
+			kGBufferSrvBaseSlot);
+
+		mTAAPass.ResizeRenderTargets(
+			md3dDevice.Get(),
+			mRenderWidth, mRenderHeight,
+			mSrvDescriptorHeap.Get());
+	}
+
+	mTaaResetHistory = true;
+	mPrevCameraValid = false;
+}
+
 void CrateApp::OnResize()
 {
 	D3DApp::OnResize();
@@ -637,22 +770,28 @@ void CrateApp::OnResize()
 
 	if (mSrvDescriptorHeap)
 	{
+		mFSR3Pass.OnResize(
+			static_cast<UINT>(mClientWidth),
+			static_cast<UINT>(mClientHeight));
+
+		ComputeRenderResolution(mRenderWidth, mRenderHeight);
+		UpdateRenderViewport();
+
 		mRenderingSystem.OnResize(
 			md3dDevice.Get(),
-			mClientWidth, mClientHeight,
+			mRenderWidth, mRenderHeight,
 			mSrvDescriptorHeap.Get(),
 			kGBufferSrvBaseSlot);
 
 		mTAAPass.OnResize(
 			md3dDevice.Get(),
-			mClientWidth, mClientHeight,
-			mSrvDescriptorHeap.Get(),
-			kSceneColorSrvSlot,
-			kTaaHistory0SrvSlot,
-			kTaaHistory1SrvSlot);
+			mRenderWidth, mRenderHeight,
+			static_cast<UINT>(mClientWidth),
+			static_cast<UINT>(mClientHeight),
+			mSrvDescriptorHeap.Get());
 
-		BuildDepthSRV();
 		mTaaResetHistory = true;
+		mPrevCameraValid = false;
 	}
 }
 
@@ -715,19 +854,21 @@ void CrateApp::Update(const GameTimer& gt)
 		}
 	}
 
+	const float dtSafe = (std::max)(gt.DeltaTime(), 1e-5f);
+	const char* fsrStatus = mFSR3Pass.IsAvailable() ? "" : " (NO DLL)";
 	char title[512];
 	sprintf_s(title,
-		"TAA[3]:%s Reproj[4]:%s Clamp[5]:%s(%s[9]) MV[6]:%s Obj[7]:%s Cam[8]:%d | fps %.0f | Legacy[H]:%s Wire[Z]:%s",
-		mTaaEnabled ? "ON" : "OFF",
+		"Mode[F3/3]:%s%s (%ux%u->%dx%d) | Sharp[F4]:%s | Reproj[4]:%s Clamp[5]:%s MV[6]:%s Obj[7]:%s | fps %.0f (%.1f ms)",
+		UpscaleModeName(mUpscaleMode),
+		IsFsrMode(mUpscaleMode) ? fsrStatus : "",
+		mRenderWidth, mRenderHeight, mClientWidth, mClientHeight,
+		mFsrSharpening ? "ON" : "OFF",
 		mTaaReprojection ? "ON" : "OFF",
 		mTaaClamping ? "ON" : "OFF",
-		mTaaClampMode == 0 ? "VarClip" : "MinMax",
 		mVisualizeMotionVectors ? "ON" : "OFF",
 		mMovingObjectActive ? "RUN" : "PAUSE",
-		mActiveCameraPreset,
-		1.0f / (std::max)(gt.DeltaTime(), 1e-5f),
-		mShowLegacyScene ? "ON" : "OFF",
-		mRenderingSystem.IsWireframe() ? "ON" : "OFF");
+		1.0f / dtSafe,
+		dtSafe * 1000.0f);
 
 	SetWindowTextA(mhMainWnd, title);
 
@@ -933,9 +1074,9 @@ void CrateApp::Draw(const GameTimer& gt)
 
 	mRenderingSystem.BeginGeometryPass(
 		mCommandList.Get(),
-		DepthStencilView(),
-		mScreenViewport,
-		mScissorRect);
+		mTAAPass.GetRenderDSV(),
+		mRenderViewport,
+		mRenderScissor);
 
 	mCommandList->SetGraphicsRootSignature(mRootSignature.Get());
 
@@ -974,16 +1115,9 @@ void CrateApp::Draw(const GameTimer& gt)
 	}
 
 	mRenderingSystem.EndGeometryPass(mCommandList.Get());
+	mTAAPass.TransitionRenderDepthToShaderResource(mCommandList.Get());
 
-	auto depthToSRV = CD3DX12_RESOURCE_BARRIER::Transition(
-		mDepthStencilBuffer.Get(),
-		D3D12_RESOURCE_STATE_DEPTH_WRITE,
-		D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-	mCommandList->ResourceBarrier(1, &depthToSRV);
-
-	CD3DX12_GPU_DESCRIPTOR_HANDLE depthSRV(
-		mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(),
-		kDepthSrvSlot, mCbvSrvDescriptorSize);
+	D3D12_GPU_DESCRIPTOR_HANDLE depthSRV = mTAAPass.GetRenderDepthSRV();
 
 	CD3DX12_GPU_DESCRIPTOR_HANDLE irradianceSRV(
 		mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(),
@@ -1015,12 +1149,13 @@ void CrateApp::Draw(const GameTimer& gt)
 		mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(),
 		kSpotLightBufSrvSlot, mCbvSrvDescriptorSize);
 
+	// 1. Lighting pass -> SceneColorHDR (at RenderResolution)
 	mTAAPass.BeginSceneColorPass(mCommandList.Get());
 	mRenderingSystem.BeginLightingPass(
 		mCommandList.Get(),
 		mTAAPass.GetSceneColorRTV(),
-		mScreenViewport,
-		mScissorRect);
+		mRenderViewport,
+		mRenderScissor);
 
 	mRenderingSystem.DrawLightingPass(
 		mCommandList.Get(),
@@ -1034,21 +1169,57 @@ void CrateApp::Draw(const GameTimer& gt)
 		spotLightBufSRV);
 	mTAAPass.EndSceneColorPass(mCommandList.Get());
 
+	// 2. AA / Upscale pass (TAA or AMD FSR 3.1)
 	D3D12_GPU_DESCRIPTOR_HANDLE finalColorSRV = mTAAPass.GetSceneColorSRV();
-	if (mTaaEnabled)
+
+	if (mUpscaleMode == UpscaleMode::TAA)
 	{
 		finalColorSRV = mTAAPass.ExecuteTAA(
 			mCommandList.Get(),
 			mSrvDescriptorHeap.Get(),
-			mScreenViewport,
-			mScissorRect,
+			mRenderViewport,
+			mRenderScissor,
 			passCB->GetGPUVirtualAddress(),
 			mRenderingSystem.GetGBuffer().GetVelocitySRVGPUHandle(),
 			depthSRV);
 		mTaaResetHistory = false;
 		++mTaaFrameIndex;
 	}
+	else if (IsFsrMode(mUpscaleMode) && mFSR3Pass.IsAvailable())
+	{
+		mTAAPass.TransitionUpscaledToUAV(mCommandList.Get());
 
+		const bool ok = mFSR3Pass.Dispatch(
+			mCommandList.Get(),
+			mTAAPass.GetSceneColorResource(),
+			mTAAPass.GetRenderDepthResource(),
+			mRenderingSystem.GetGBuffer().GetVelocityResource(),
+			mTAAPass.GetUpscaledResource(),
+			mRenderWidth,
+			mRenderHeight,
+			static_cast<UINT>(mClientWidth),
+			static_cast<UINT>(mClientHeight),
+			mCurrentJitterPx.x,
+			mCurrentJitterPx.y,
+			gt.DeltaTime() * 1000.0f,
+			mTaaResetHistory,
+			1.0f,
+			5000.0f,
+			0.25f * MathHelper::Pi,
+			mFsrSharpening,
+			0.8f,
+			mFsrDebugView);
+
+		mTAAPass.TransitionUpscaledToSRV(mCommandList.Get());
+
+		if (ok)
+			finalColorSRV = mTAAPass.GetUpscaledSRV();
+
+		mTaaResetHistory = false;
+		++mTaaFrameIndex;
+	}
+
+	// 3. PostProcess pass -> BackBuffer (at DisplayResolution)
 	auto bbToRT = CD3DX12_RESOURCE_BARRIER::Transition(
 		CurrentBackBuffer(),
 		D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1070,18 +1241,14 @@ void CrateApp::Draw(const GameTimer& gt)
 		D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 	mCommandList->ResourceBarrier(1, &bbToPresent);
 
-	auto depthToWrite = CD3DX12_RESOURCE_BARRIER::Transition(
-		mDepthStencilBuffer.Get(),
-		D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-		D3D12_RESOURCE_STATE_DEPTH_WRITE);
-	mCommandList->ResourceBarrier(1, &depthToWrite);
+	mTAAPass.TransitionRenderDepthToDepthWrite(mCommandList.Get());
 
 	ThrowIfFailed(mCommandList->Close());
 
 	ID3D12CommandList* cmdsLists[] = { mCommandList.Get() };
 	mCommandQueue->ExecuteCommandLists(_countof(cmdsLists), cmdsLists);
 
-	ThrowIfFailed(mSwapChain->Present(0, 0));
+	ThrowIfFailed(mSwapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
 	mCurrBackBuffer = (mCurrBackBuffer + 1) % SwapChainBufferCount;
 
 	mCurrFrameResource->Fence = ++mCurrentFence;
@@ -1096,26 +1263,35 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	XMMATRIX unjitteredProj = XMLoadFloat4x4(&mProj);
 	XMMATRIX unjitteredViewProj = XMMatrixMultiply(view, unjitteredProj);
 
-	float jitterUvX = 0.0f;
-	float jitterUvY = 0.0f;
-	float jitterNdcX = 0.0f;
-	float jitterNdcY = 0.0f;
+	float jx = 0.0f;
+	float jy = 0.0f;
 
-	if (mTaaEnabled)
+	if (mUpscaleMode == UpscaleMode::TAA)
 	{
 		uint32_t haltonIdx = (mTaaFrameIndex % 16u) + 1u;
-		float haltonX = Halton(haltonIdx, 2u) - 0.5f;
-		float haltonY = Halton(haltonIdx, 3u) - 0.5f;
-
-		float w = static_cast<float>((std::max)(1, mClientWidth));
-		float h = static_cast<float>((std::max)(1, mClientHeight));
-
-		jitterUvX = haltonX / w;
-		jitterUvY = haltonY / h;
-
-		jitterNdcX = 2.0f * jitterUvX;
-		jitterNdcY = -2.0f * jitterUvY;
+		jx = Halton(haltonIdx, 2u) - 0.5f;
+		jy = Halton(haltonIdx, 3u) - 0.5f;
 	}
+	else if (IsFsrMode(mUpscaleMode))
+	{
+		mFSR3Pass.GetJitterOffset(
+			mTaaFrameIndex,
+			mRenderWidth,
+			static_cast<UINT>((std::max)(1, mClientWidth)),
+			jx, jy);
+	}
+
+	mCurrentJitterPx = XMFLOAT2(jx, jy);
+
+	const float rw = static_cast<float>((std::max)(1u, mRenderWidth));
+	const float rh = static_cast<float>((std::max)(1u, mRenderHeight));
+	const float dw = static_cast<float>((std::max)(1, mClientWidth));
+	const float dh = static_cast<float>((std::max)(1, mClientHeight));
+
+	const float jitterUvX = jx / rw;
+	const float jitterUvY = jy / rh;
+	const float jitterNdcX = 2.0f * jitterUvX;
+	const float jitterNdcY = -2.0f * jitterUvY;
 
 	XMFLOAT4X4 jitteredProjF = mProj;
 	jitteredProjF(2, 0) += jitterNdcX;
@@ -1149,8 +1325,10 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	XMStoreFloat4x4(&mMainPassCB.ViewProj, XMMatrixTranspose(viewProj));
 	XMStoreFloat4x4(&mMainPassCB.InvViewProj, XMMatrixTranspose(invVP));
 	mMainPassCB.EyePosW = mEyePos;
-	mMainPassCB.RenderTargetSize = XMFLOAT2((float)mClientWidth, (float)mClientHeight);
-	mMainPassCB.InvRenderTargetSize = XMFLOAT2(1.0f / (std::max)(1, mClientWidth), 1.0f / (std::max)(1, mClientHeight));
+	mMainPassCB.RenderTargetSize = XMFLOAT2(rw, rh);
+	mMainPassCB.InvRenderTargetSize = XMFLOAT2(1.0f / rw, 1.0f / rh);
+	mMainPassCB.DisplayTargetSize = XMFLOAT2(dw, dh);
+	mMainPassCB.InvDisplayTargetSize = XMFLOAT2(1.0f / dw, 1.0f / dh);
 	mMainPassCB.NearZ = 1.0f;
 	mMainPassCB.FarZ = 5000.0f;
 	mMainPassCB.TotalTime = gt.TotalTime();
@@ -1244,7 +1422,7 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	mMainPassCB.TAAFirstFrame = mTaaResetHistory ? 1 : 0;
 	mMainPassCB.TAAEnableReprojection = mTaaReprojection ? 1 : 0;
 	mMainPassCB.TAAEnableClamping = mTaaClamping ? 1 : 0;
-	mMainPassCB.TAAEnabled = mTaaEnabled ? 1 : 0;
+	mMainPassCB.TAAEnabled = (mUpscaleMode != UpscaleMode::Off) ? 1 : 0;
 	mMainPassCB.VisualizeMotionVectors = mVisualizeMotionVectors ? 1 : 0;
 	mMainPassCB.TAAClampMode = mTaaClampMode;
 
@@ -1254,21 +1432,6 @@ void CrateApp::UpdateMainPassCB(const GameTimer& gt)
 	mPrevEyePos = mEyePos;
 	mPrevTotalTime = gt.TotalTime();
 	mPrevJitterUV = XMFLOAT2(jitterUvX, jitterUvY);
-}
-
-void CrateApp::BuildDepthSRV()
-{
-	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-	srvDesc.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-	srvDesc.Texture2D.MipLevels = 1;
-
-	CD3DX12_CPU_DESCRIPTOR_HANDLE handle(
-		mSrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart(),
-		kDepthSrvSlot, mCbvSrvDescriptorSize);
-
-	md3dDevice->CreateShaderResourceView(mDepthStencilBuffer.Get(), &srvDesc, handle);
 }
 
 void CrateApp::BuildRootSignature()
@@ -2136,12 +2299,12 @@ void CrateApp::OnKeyboardInput(const GameTimer& gt)
 		if ((int)mFiredSpots.size() < kMaxFiredSpots - 1)
 		{
 			static const XMFLOAT3 kSpotColors[] = {
-				{ 8.0f, 2.0f, 0.5f },
-				{ 0.5f, 8.0f, 1.0f },
-				{ 2.0f, 0.5f, 9.0f },
-				{ 8.0f, 8.0f, 0.5f },
-				{ 0.5f, 8.0f, 8.0f },
-				{ 8.0f, 1.0f, 8.0f },
+				{8.0f, 2.0f, 0.5f},
+				{0.5f, 8.0f, 1.0f},
+				{2.0f, 0.5f, 9.0f},
+				{8.0f, 8.0f, 0.5f},
+				{0.5f, 8.0f, 8.0f},
+				{8.0f, 1.0f, 8.0f},
 			};
 			XMFLOAT3 col = kSpotColors[mNextSpotColorIdx % _countof(kSpotColors)];
 			++mNextSpotColorIdx;
@@ -2201,10 +2364,28 @@ void CrateApp::OnKeyboardInput(const GameTimer& gt)
 
 	if (pressedEdge('3', mWas3Down))
 	{
-		mTaaEnabled = !mTaaEnabled;
-		if (mTaaEnabled)
-			mTaaResetHistory = true;
+		if (mUpscaleMode == UpscaleMode::Off)
+			mUpscaleMode = (mLastActiveMode == UpscaleMode::Off) ? UpscaleMode::TAA : mLastActiveMode;
+		else
+		{
+			mLastActiveMode = mUpscaleMode;
+			mUpscaleMode = UpscaleMode::Off;
+		}
+		ApplyRenderResolution(true);
 	}
+	if (pressedEdge(VK_F3, mWasF3Down))
+	{
+		int nextMode = (static_cast<int>(mUpscaleMode) + 1) % static_cast<int>(UpscaleMode::Count);
+		mUpscaleMode = static_cast<UpscaleMode>(nextMode);
+		if (mUpscaleMode != UpscaleMode::Off)
+			mLastActiveMode = mUpscaleMode;
+		ApplyRenderResolution(true);
+	}
+	if (pressedEdge(VK_F4, mWasF4Down))
+		mFsrSharpening = !mFsrSharpening;
+	if (pressedEdge(VK_F5, mWasF5Down))
+		mFsrDebugView = !mFsrDebugView;
+
 	if (pressedEdge('4', mWas4Down))
 		mTaaReprojection = !mTaaReprojection;
 	if (pressedEdge('5', mWas5Down))
@@ -2902,7 +3083,7 @@ void CrateApp::BuildVoxelTerrain()
 		auto boxItem = std::make_unique<RenderItem>();
 		boxItem->ObjCBIndex = (UINT)mAllRitems.size();
 		boxItem->NumFramesDirty = gNumFrameResources;
-		boxItem->Mat = mMaterials["woodCrate"].get();
+		boxItem->Mat = mMaterials["chessboard"].get();
 		boxItem->Geo = boxGeo;
 		boxItem->PrimitiveType = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 		boxItem->IndexCount = boxSub.IndexCount;

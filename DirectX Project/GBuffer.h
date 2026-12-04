@@ -47,26 +47,32 @@ public:
 
     void TransitionToRenderTarget(ID3D12GraphicsCommandList* cmdList)
     {
+        const D3D12_RESOURCE_STATES allSrv =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
         D3D12_RESOURCE_BARRIER barriers[NumRTs] = {
             CD3DX12_RESOURCE_BARRIER::Transition(mAlbedoBuffer.Get(),
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
             CD3DX12_RESOURCE_BARRIER::Transition(mNormalBuffer.Get(),
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
             CD3DX12_RESOURCE_BARRIER::Transition(mVelocityBuffer.Get(),
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)
+                allSrv, D3D12_RESOURCE_STATE_RENDER_TARGET)
         };
         cmdList->ResourceBarrier(NumRTs, barriers);
     }
 
     void TransitionToShaderResource(ID3D12GraphicsCommandList* cmdList)
     {
+        const D3D12_RESOURCE_STATES allSrv =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
         D3D12_RESOURCE_BARRIER barriers[NumRTs] = {
             CD3DX12_RESOURCE_BARRIER::Transition(mAlbedoBuffer.Get(),
                 D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
             CD3DX12_RESOURCE_BARRIER::Transition(mNormalBuffer.Get(),
                 D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
             CD3DX12_RESOURCE_BARRIER::Transition(mVelocityBuffer.Get(),
-                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                D3D12_RESOURCE_STATE_RENDER_TARGET, allSrv)
         };
         cmdList->ResourceBarrier(NumRTs, barriers);
     }
@@ -86,13 +92,18 @@ public:
     CD3DX12_GPU_DESCRIPTOR_HANDLE GetSRVGPUHandle()         const { return mSRVGPUHandle; }
     CD3DX12_GPU_DESCRIPTOR_HANDLE GetVelocitySRVGPUHandle() const { return mVelocitySRVGPUHandle; }
 
+    ID3D12Resource* GetVelocityResource() const { return mVelocityBuffer.Get(); }
+
     UINT Width()  const { return mWidth; }
     UINT Height() const { return mHeight; }
 
 private:
     void CreateBuffers(ID3D12Device* device, UINT width, UINT height)
     {
-        auto CreateRT = [&](DXGI_FORMAT fmt, Microsoft::WRL::ComPtr<ID3D12Resource>& res)
+        const D3D12_RESOURCE_STATES allSrv =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+        auto CreateRT = [&](DXGI_FORMAT fmt, D3D12_RESOURCE_STATES initState, Microsoft::WRL::ComPtr<ID3D12Resource>& res)
             {
                 D3D12_RESOURCE_DESC desc = {};
                 desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -113,13 +124,13 @@ private:
                 CD3DX12_HEAP_PROPERTIES heapProps(D3D12_HEAP_TYPE_DEFAULT);
                 ThrowIfFailed(device->CreateCommittedResource(
                     &heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv,
+                    initState, &cv,
                     IID_PPV_ARGS(res.GetAddressOf())));
             };
 
-        CreateRT(AlbedoFormat, mAlbedoBuffer);
-        CreateRT(NormalFormat, mNormalBuffer);
-        CreateRT(VelocityFormat, mVelocityBuffer);
+        CreateRT(AlbedoFormat, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, mAlbedoBuffer);
+        CreateRT(NormalFormat, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, mNormalBuffer);
+        CreateRT(VelocityFormat, allSrv, mVelocityBuffer);
     }
 
     void CreateViews(ID3D12Device* device,
